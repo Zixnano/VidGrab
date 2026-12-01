@@ -2225,6 +2225,210 @@ def record_stat(nbytes):
         log(f"couldn't record download stat: {e}")
 
 
+# --- unknown-extension repair (2026-11-25) --------------------------------
+# yt-dlp's generic extractor names a file it cannot classify "<id>.UNKNOWN_VIDEO"
+# (seen on Dropbox links whose URL path carries no file extension), and some
+# hosts hand out extensionless names. Windows then shows "UNKNOWN_VIDEO File"
+# and nothing opens it. The bytes are normally a perfectly good video, so the
+# fix is to look at the CONTENT, name the file correctly, and only then let the
+# auto-MP4 step run. It runs for every engine, before any conversion, and never
+# touches a file whose extension already looks real. (Confirmed cause of the
+# 2026-11-25 898 MB case: a Dropbox /zip_download_get/ folder link, i.e. a ZIP.)
+_BAD_EXTS = {"", ".unknown_video", ".unknown", ".unknown_audio", ".unknown_file",
+             ".bin", ".tmp", ".temp", ".download", ".crdownload", ".dat"}
+
+_FFPROBE_EXT_MAP = {
+    "mov": ".mp4", "matroska": ".mkv", "webm": ".webm", "avi": ".avi",
+    "mpegts": ".ts", "flv": ".flv", "asf": ".wmv", "mpeg": ".mpg",
+    "ogg": ".ogg", "mp3": ".mp3", "wav": ".wav", "flac": ".flac", "aac": ".aac",
+}
+
+
+def _ext_is_suspect(path):
+    """True when the name has no believable extension (empty, a known
+    placeholder like .UNKNOWN_VIDEO, or a 'suffix' that is really part of a
+    title such as 'Show v1.2 final')."""
+    suf = Path(path).suffix.lower()
+    if suf in _BAD_EXTS:
+        return True
+    return re.fullmatch(r"\.[a-z0-9]{1,5}", suf) is None
+
+
+def _sniff_ext(path):
+    """Extension from the file's magic bytes, or '' when not a known media
+    container. Reads only the first 64 KB."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(65536)
+    except OSError:
+        return ""
+    if len(head) < 12:
+        return ""
+    if head[4:8] == b"ftyp":
+        brand = head[8:12]
+        if brand == b"qt  ":
+            return ".mov"
+        if brand in (b"M4A ", b"M4B "):
+            return ".m4a"
+        if brand[:2] == b"3g":
+            return ".3gp"
+        if brand in (b"heic", b"heix", b"hevc", b"mif1", b"msf1"):
+            return ".heic"   # stills share the MP4 box layout: never ".mp4"
+        if brand in (b"avif", b"avis"):
+            return ".avif"
+        return ".mp4"
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return ".webm" if b"webm" in head[:200] else ".mkv"
+    if head[:4] == b"RIFF":
+        if head[8:12] == b"AVI ":
+            return ".avi"
+        if head[8:12] == b"WAVE":
+            return ".wav"
+        if head[8:12] == b"WEBP":
+            return ".webp"
+        return ""
+    if head[:3] == b"FLV":
+        return ".flv"
+    if head[:4] == b"OggS":
+        return ".ogg"
+    if head[:8] == b"\x30\x26\xb2\x75\x8e\x66\xcf\x11":
+        return ".wmv"
+    if head[:4] == b"\x00\x00\x01\xba":
+        return ".mpg"
+    if len(head) > 376 and head[0] == 0x47 and head[188] == 0x47 and head[376] == 0x47:
+        return ".ts"
+    if head[:4] == b"fLaC":
+        return ".flac"
+    # Non-media files that land here the same way. Dropbox "download folder"
+    # links (/zip_download_get/) are zip archives, not videos.
+    if head[:4] in (b"PK\x03\x04", b"PK\x05\x06"):
+        if head[30:38] == b"mimetype" and b"application/epub+zip" in head[:120]:
+            return ".epub"
+        return ".zip"
+    if head[:6] == b"7z\xbc\xaf\x27\x1c":
+        return ".7z"
+    if head[:6] == b"Rar!\x1a\x07":
+        return ".rar"
+    if head[:2] == b"\x1f\x8b":
+        return ".gz"
+    if head[:3] == b"BZh":
+        return ".bz2"
+    if head[:6] == b"\xfd7zXZ\x00":
+        return ".xz"
+    if head[:4] == b"\x28\xb5\x2f\xfd":
+        return ".zst"
+    if head[257:262] == b"ustar":
+        return ".tar"
+    if head[32769:32774] == b"CD001":
+        return ".iso"
+    if head[:5] == b"%PDF-":
+        return ".pdf"
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if head[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    if head[:4] in (b"II*\x00", b"MM\x00*"):
+        return ".tif"
+    if head[:4] == b"wOFF":
+        return ".woff"
+    if head[:4] == b"wOF2":
+        return ".woff2"
+    if head[:4] == b"OTTO":
+        return ".otf"
+    if head[:4] == b"\x00\x01\x00\x00":
+        return ".ttf"
+    if head[:2] == b"MZ" and b"This program" in head[:256]:
+        return ".exe"
+    if head[:16] == b"SQLite format 3\x00":
+        return ".sqlite"
+    if head[:3] == b"ID3" or (head[0] == 0xFF and (head[1] & 0xE0) == 0xE0
+                              and (head[1] & 0x06) != 0):
+        return ".mp3"
+    return ""
+
+
+def _sniff_text_ext(path):
+    """For files with no binary signature: html / json / xml / txt when the
+    first 8 KB is plain text (an HTML error page saved as a video is common)."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8192)
+    except OSError:
+        return ""
+    if not head or b"\x00" in head:
+        return ""
+    try:
+        txt = head.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            txt = head[:-3].decode("utf-8")      # cut mid-character at 8 KB
+        except UnicodeDecodeError:
+            return ""
+    low = txt.lstrip("\ufeff \t\r\n").lower()
+    if low.startswith(("<!doctype html", "<html", "<head", "<body")) or "<html" in low[:500]:
+        return ".html"
+    if low.startswith("<?xml"):
+        return ".xml"
+    if low[:1] in ("{", "["):
+        return ".json"
+    return ".txt"
+
+
+def _ffprobe_ext_guess(path):
+    """Fallback when the magic bytes are not recognised: ask ffprobe."""
+    _ffdir = find_ffmpeg_dir()
+    ffprobe = str(Path(_ffdir) / "ffprobe.exe") if _ffdir else "ffprobe"
+    try:
+        r = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "format=format_name",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, timeout=30, text=True, errors="replace",
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        first = (r.stdout or "").strip().lower().split(",")[0].strip()
+        return _FFPROBE_EXT_MAP.get(first, "")
+    except Exception as e:
+        log(f"fix-ext: ffprobe guess failed on {Path(path).name}: {e}")
+        return ""
+
+
+def fix_unknown_extension(job, dest):
+    """Rename a finished download whose extension is missing or a placeholder
+    (.UNKNOWN_VIDEO etc.) to the extension its content really has. Returns the
+    (possibly new) path and keeps job['filename'] / job['dest'] in sync.
+    Never raises, never deletes, and leaves the file alone if the content is
+    not recognised."""
+    try:
+        dest = Path(dest)
+        if not dest.is_file() or dest.stat().st_size == 0:
+            return dest
+        if not _ext_is_suspect(dest):
+            return dest
+        ext = _sniff_ext(dest) or _ffprobe_ext_guess(dest) or _sniff_text_ext(dest)
+        if not ext and dest.suffix.lower().startswith(".unknown"):
+            # Nothing recognised, but ".unknown_video" is a lie either way:
+            # ".bin" is honest and never looks like a broken video.
+            ext = ".bin"
+        if not ext:
+            log(f"fix-ext: {dest.name} has an unusual extension and the content "
+                f"is not recognised, leaving as-is")
+            return dest
+        base = dest.stem if dest.suffix.lower() in _BAD_EXTS else dest.name
+        target = dest.with_name(base + ext)
+        if target.exists():
+            target = _unique_path(target)
+        dest.rename(target)
+        log(f"fix-ext: {dest.name} -> {target.name} (detected {ext} from content)")
+        job["filename"] = target.name
+        job["dest"] = str(target)
+        return target
+    except Exception as e:
+        log(f"fix-ext: could not repair extension for {dest}: {e}")
+        return Path(dest)
+
+
 AUDIO_ONLY_TARGETS = {"mp3", "flac", "opus", "m4a"}
 
 
@@ -3006,6 +3210,7 @@ def _finalize_single(job_id, job, part, dest):
         log(f"job {job_id}: WARNING — size mismatch (got {actual}, "
             f"expected {job['size_total']})")
         job["error"] = f"size mismatch: {actual}/{job['size_total']}"
+    dest = fix_unknown_extension(job, dest)
     dest = maybe_convert_target(job, dest)
     if not _try_transition(job, JobEvent.COMPLETE):
         # Paused/stopped while converting: not done, so no completion side effects.
@@ -3377,6 +3582,9 @@ def run_ytdlp(job_id):
         # registry filename.
         job["dest"] = str(real)
         job["filename"] = real.name
+        # yt-dlp names unclassifiable files "<id>.UNKNOWN_VIDEO": give the file
+        # its real extension (from its content) BEFORE any conversion.
+        real = fix_unknown_extension(job, real)
         # maybe_convert_target falls back to auto-mp4 when the job has no
         # explicit target, and honors target_format even when auto_mp4 is off.
         real = maybe_convert_target(job, real)
@@ -6712,12 +6920,21 @@ the monitor), with a minimum small enough that it can always be shrunk until
 every button is reachable. Content that does not fit scrolls instead of
 forcing the window big.
 
+Applies to EVERY dialog, not just the ones that call install_fit: the first
+install_fit call (the main window makes one at startup) installs an
+application-wide filter, and from then on each QDialog is wrapped in a scroll
+area (make_scrollable) the first time it is shown, capped to the screen it
+opens on, and given a minimum size small enough to shrink. So a new dialog
+added later is covered without remembering to call anything. Set the
+environment variable VG_NO_AUTOFIT=1 to switch the automatic part off.
+
 apply_app_qss: QApplication.setStyleSheet re-polishes every widget in the app
 even when the text is identical. This skips the call when nothing changed.
 """
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, QTimer, Qt
 from PySide6.QtGui import QCursor, QGuiApplication
+from PySide6.QtWidgets import QApplication, QDialog, QFrame, QScrollArea, QVBoxLayout, QWidget
 
 FRACTION = 0.92          # a window never asks for more than this share of the screen
 
@@ -6788,17 +7005,149 @@ def ensure_on_screen(win):
         pass
 
 
+def make_scrollable(win):
+    """Wrap `win`'s existing layout in a QScrollArea so the window no longer
+    has to be as tall/wide as its content. Idempotent. The window's own
+    minimum size (set by fit_to_screen) then governs, and whatever does not
+    fit scrolls."""
+    if getattr(win, "_vg_scroll", None) is not None:
+        return win._vg_scroll
+    old = win.layout()
+    if old is None:
+        return None
+    body = QWidget()
+    body.setObjectName("VgScrollBody")
+    body.setStyleSheet("#VgScrollBody { background: transparent; }")
+    body.setLayout(old)              # Qt re-parents the layout to `body`
+    scroll = QScrollArea(win)
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.NoFrame)
+    scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+    scroll.viewport().setAutoFillBackground(False)
+    scroll.setWidget(body)
+    body.setAutoFillBackground(False)
+    outer = QVBoxLayout(win)
+    outer.setContentsMargins(0, 0, 0, 0)
+    outer.addWidget(scroll)
+    win._vg_scroll = scroll
+    return scroll
+
+
+def auto_scroll_if_needed(win):
+    """If a dialog's layout needs more room than the screen offers, make it
+    scrollable and pull it back inside the screen. No-op for dialogs that fit
+    and for anything that is not a QDialog."""
+    if not isinstance(win, QDialog) or getattr(win, "_vg_scroll", None) is not None:
+        return False
+    lay = win.layout()
+    scr = _screen_for(win)
+    if lay is None or scr is None:
+        return False
+    av = scr.availableGeometry()
+    need = lay.totalMinimumSize()
+    # ~40 px for the title bar and frame.
+    if (need.height() <= av.height() * FRACTION - 40
+            and need.width() <= av.width() * FRACTION):
+        return False
+    if make_scrollable(win) is None:
+        return False
+    win.resize(min(win.width(), int(av.width() * FRACTION)),
+               min(win.height(), int(av.height() * FRACTION) - 40))
+    return True
+
+
+def _after_show(win):
+    try:
+        auto_scroll_if_needed(win)
+    except Exception:
+        pass
+    ensure_on_screen(win)
+
+
 class _ShowFilter(QObject):
-    """Runs ensure_on_screen once the window is really shown."""
+    """Per-window: runs the fit checks once the window is really shown."""
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Show and not event.spontaneous():
-            QTimer.singleShot(0, lambda w=obj: ensure_on_screen(w))
+            QTimer.singleShot(0, lambda w=obj: _after_show(w))
         return False
+
+
+# Dialogs whose own layout is native or purpose-built: never wrapped.
+_SKIP_CLASSES = {"QMessageBox", "QFileDialog", "QColorDialog", "QFontDialog",
+                 "QInputDialog", "QProgressDialog", "QWizard", "QErrorMessage"}
+
+
+def _wrappable(win):
+    if not isinstance(win, QDialog) or win.layout() is None:
+        return False
+    if win.windowType() not in (Qt.Window, Qt.Dialog):
+        return False
+    if getattr(win, "_vg_scroll", None) is not None:
+        return False
+    return not any(c.__name__ in _SKIP_CLASSES for c in type(win).__mro__)
+
+
+def fit_dialog(win):
+    """Make one dialog resizable on any screen: cap it to the screen, lower an
+    oversized minimum, and wrap its content in a scroll area."""
+    scr = _screen_for(win)
+    if scr is None:
+        return
+    av = scr.availableGeometry()
+    max_w = int(av.width() * FRACTION)
+    max_h = int(av.height() * FRACTION) - 40          # title bar + frame
+    if _wrappable(win):
+        asked = hasattr(win, "_vg_fit_filter")     # called install_fit: its minimum is deliberate
+        keep_min = win.minimumSize() if asked else None
+        keep_size = win.size()
+        make_scrollable(win)
+        # The old minimum was driven by the (now scrolling) content, so reset
+        # it: only an explicit, small minimum should limit shrinking.
+        if keep_min is not None:
+            win.setMinimumSize(min(keep_min.width(), max_w), min(keep_min.height(), max_h))
+        else:
+            win.setMinimumSize(min(360, max_w, keep_size.width()),
+                               min(240, max_h, keep_size.height()))
+        win.resize(keep_size)
+    else:
+        win.setMinimumSize(min(win.minimumWidth(), max_w),
+                           min(win.minimumHeight(), max_h))
+    if win.width() > max_w or win.height() > max_h:
+        win.resize(min(win.width(), max_w), min(win.height(), max_h))
+
+
+class _GlobalFit(QObject):
+    """Application-wide: every top-level QDialog gets fit_dialog on first show."""
+
+    def eventFilter(self, obj, event):
+        try:
+            if (event.type() == QEvent.Show and not event.spontaneous()
+                    and isinstance(obj, QDialog)
+                    and not getattr(obj, "_vg_fit_seen", False)):
+                obj._vg_fit_seen = True
+                fit_dialog(obj)
+                QTimer.singleShot(0, lambda w=obj: ensure_on_screen(w))
+        except Exception:
+            pass
+        return False
+
+
+def _ensure_global_filter():
+    import os
+    if os.environ.get("VG_NO_AUTOFIT"):
+        return
+    app = QApplication.instance()
+    if app is None or getattr(app, "_vg_global_fit", None) is not None:
+        return
+    flt = _GlobalFit(app)
+    app._vg_global_fit = flt
+    app.installEventFilter(flt)
 
 
 def install_fit(win, width, height, min_w=420, min_h=320):
     """fit_to_screen now, and keep the window on screen each time it is shown."""
+    _ensure_global_filter()
     fit_to_screen(win, width, height, min_w, min_h)
     flt = _ShowFilter(win)
     win._vg_fit_filter = flt
@@ -15725,8 +16074,8 @@ from PySide6.QtCore import QPointF, QProcess, QRectF, Qt, QThread, QTimer, QUrl,
 from PySide6.QtGui import QColor, QMovie, QPainter, QPen, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
-    QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar,
-    QPushButton, QRadioButton, QSizePolicy, QSlider, QStackedWidget, QTabWidget,
+    QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar,
+    QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSlider, QStackedWidget, QTabWidget,
     QVBoxLayout, QWidget,
 )
 
@@ -16075,7 +16424,11 @@ class ToolkitDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Media Toolkit")
         self.setAcceptDrops(True)
-        install_fit(self, 940, 800, 600, 440)
+        # Smaller default and a small minimum: the editing area scrolls and the
+        # progress bar + buttons stay pinned, so the window can be any size.
+        self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
+        self.setSizeGripEnabled(True)
+        install_fit(self, 900, 680, 520, 340)
 
         self._src = None
         self._info = {}
@@ -16105,7 +16458,26 @@ class ToolkitDialog(QDialog):
 
     # ---------------------------------------------------------------- UI
     def _build_ui(self):
-        root = QVBoxLayout(self)
+        # Layout: [scrolling editing area] + [pinned footer: progress, status,
+        # buttons]. The scroll area is what lets the window shrink below the
+        # content's natural height instead of running off the screen.
+        outer = QVBoxLayout(self)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll.viewport().setAutoFillBackground(False)
+        body = QWidget()
+        body.setObjectName("ToolkitBody")
+        body.setStyleSheet("#ToolkitBody { background: transparent; }")
+        body.setAutoFillBackground(False)
+        root = QVBoxLayout(body)
+        root.setContentsMargins(0, 0, 6, 0)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
+        self._vg_scroll = scroll        # tells gui_fit not to wrap it again
+        foot = QVBoxLayout()
+        outer.addLayout(foot)
 
         top = QHBoxLayout()
         self.src_label = QLabel("Drop a video here or click Open file\u2026")
@@ -16117,7 +16489,7 @@ class ToolkitDialog(QDialog):
         root.addLayout(top)
 
         self.stack = QStackedWidget()
-        self.stack.setMinimumHeight(250)
+        self.stack.setMinimumHeight(140)
         self.placeholder = QLabel("No video loaded")
         self.placeholder.setAlignment(Qt.AlignCenter)
         self.placeholder.setObjectName("EmptyState")
@@ -16205,10 +16577,10 @@ class ToolkitDialog(QDialog):
         self.bar.setRange(0, 100)
         self.bar.setValue(0)
         self.bar.setTextVisible(True)
-        root.addWidget(self.bar)
+        foot.addWidget(self.bar)
         self.status = QLabel("")
         self.status.setWordWrap(True)
-        root.addWidget(self.status)
+        foot.addWidget(self.status)
 
         bt = QHBoxLayout()
         self.view_orig = QPushButton("Original")
@@ -16242,7 +16614,7 @@ class ToolkitDialog(QDialog):
         bt.addStretch(1)
         for w in (self.b_cancel, self.b_export, b_close):
             bt.addWidget(w)
-        root.addLayout(bt)
+        foot.addLayout(bt)
 
     def _build_compress(self):
         w = QWidget()
@@ -21485,8 +21857,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()"""Application settings, paths, filename helpers, bandwidth profiles."""
-from pathlib import Path
+    main()from pathlib import Path
 from urllib.parse import unquote
 import copy
 from urllib.parse import urlparse, parse_qs
@@ -22160,6 +22531,21 @@ _FILENAME_QUERY_KEYS = ("fn", "filename", "file", "name", "file_name")
 def detect_type(url):
     if ".m3u8" in url.lower() or ".mpd" in url.lower():
         return "ytdlp"
+    # Dropbox direct-content links (dl.dropboxusercontent.com, and the
+    # /zip_download_get/ "download folder" links) carry no file extension, so
+    # they used to fall through to yt-dlp, which saved them as
+    # "<id>.UNKNOWN_VIDEO". They are plain file downloads: the generic engine
+    # takes the real name from Content-Disposition and supports resume.
+    try:
+        _du = urlparse(url)
+        _dh = (_du.hostname or "").lower()
+        _dp = (_du.path or "").lower()
+        if _dh.endswith("dropboxusercontent.com") or "/zip_download_get" in _dp:
+            return "generic"
+        if _dh.endswith("dropbox.com") and "dl=1" in (_du.query or "").lower():
+            return "generic"
+    except ValueError:
+        pass
     # Path only: an extension-looking string in a query value or host must
     # not route a page URL to the generic downloader (the query-value check
     # below handles fn=/filename=/format= on its own terms).

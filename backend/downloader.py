@@ -374,7 +374,29 @@ AUDIO_ONLY_TARGETS = {"mp3", "flac", "opus", "m4a"}
 
 
 
+# v5.6: optional audio enhancement (enhance.py). Guarded so a missing or
+# broken module can never stop downloads.
+try:
+    from enhance import maybe_enhance_audio as _maybe_enhance_audio
+except Exception as _enh_exc:
+    _maybe_enhance_audio = None
+    log(f"enhance module not loaded: {_enh_exc}")
+
+
 def maybe_convert_target(job, dest):
+    """Convert (see _convert_target_only), then run the optional audio
+    enhancement. The enhanced copy is written beside the original; dest is
+    always the converted original. Enhancement problems never fail the job."""
+    dest = _convert_target_only(job, dest)
+    if _maybe_enhance_audio is not None and job.get("enhance"):
+        try:
+            _maybe_enhance_audio(job, dest)
+        except Exception as e:
+            log(f"enhance: skipped for {Path(dest).name}: {e}")
+    return dest
+
+
+def _convert_target_only(job, dest):
     """Convert a finished direct download to the job's requested target
     format; when no target was requested, fall back to the legacy
     auto-mp4 behavior. Audio-only targets strip the video track."""

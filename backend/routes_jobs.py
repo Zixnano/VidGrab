@@ -14,6 +14,16 @@ from logging_setup import log
 from settings import save_settings, STATE
 from api import _find_duplicate, cleanup_partial_files
 
+# v5.6: "flac+clean" style target formats (format + "+" + enhance preset).
+# Guarded so a missing enhance.py can never stop the server from starting.
+try:
+    from enhance import split_target_format as _split_target_format
+except Exception as _enh_exc:
+    log(f"enhance module not loaded: {_enh_exc}")
+
+    def _split_target_format(value):
+        return value, None
+
 jobs_bp = Blueprint("routes_jobs", __name__)
 
 
@@ -125,15 +135,19 @@ def download():
             log(f"download: {url} is already {_j['status']} as job {_j['id']}; not queuing a duplicate")
             return jsonify({"job_id": _j["id"], "duplicate_of": _j["id"],
                             "already_queued": True, "status": _j["status"]})
+    _tf, _enhance = _split_target_format(data.get("target_format"))
     jid = new_job(
         url, filename=data.get("filename"), category=data.get("category"),
         referer=data.get("referer"), cookie=data.get("cookie"),
         user_agent=data.get("user_agent"), job_type=data.get("type"),
-        format_id=data.get("format_id"), target_format=data.get("target_format"),
+        format_id=data.get("format_id"), target_format=_tf,
         resolution=data.get("resolution"), multi=bool(data.get("multi")),
         download_playlist=data.get("download_playlist", False),
         page_url=data.get("page_url"),
     )
+    if _enhance and jid in JOBS:
+        # Read by downloader.maybe_convert_target() when the file finishes.
+        JOBS[jid]["enhance"] = _enhance
     # The job is still created (re-downloading on purpose is legitimate);
     # the hint lets the caller tell the user it was a repeat.
     return jsonify({"job_id": jid, "duplicate_of": dup["id"] if dup else None})
@@ -164,19 +178,23 @@ def batch():
                 "created_ts": batch_ts,
             }
             deferred_save = True
-        ids.append(new_job(
+        _tf, _enhance = _split_target_format(it.get("target_format"))
+        _jid = new_job(
             it["url"], filename=it.get("filename"),
             category=it.get("category"),
             referer=data.get("referer"), cookie=data.get("cookie"),
             user_agent=data.get("user_agent"),
             job_type=it.get("type"),
             format_id=it.get("format_id"),
-            target_format=it.get("target_format"),
+            target_format=_tf,
             resolution=it.get("resolution"), multi=bool(it.get("multi")),
             download_playlist=it.get("download_playlist", data.get("download_playlist", False)),
             page_url=data.get("page_url") or data.get("referer"),
             **pl,
-        ))
+        )
+        if _enhance and _jid in JOBS:
+            JOBS[_jid]["enhance"] = _enhance
+        ids.append(_jid)
     if deferred_save:
         save_jobs_snapshot()
     return jsonify({"job_ids": ids})
