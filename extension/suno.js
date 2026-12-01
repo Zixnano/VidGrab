@@ -8,10 +8,13 @@
 //   3. FLAC and FLAC + Enhance choices. "Enhance" is done by the desktop app
 //      (enhance.py); the extension only sends target_format "flac+clean" etc.
 //
-// Songs are fetched straight from Suno's CDN by song id
-// (https://cdn1.suno.ai/<id>.mp3), so nothing has to be sniffed first. The
-// download goes through the normal RELAY_DOWNLOAD message, so no background
-// change is needed. Only download songs you made or have the rights to.
+// Suno's CDN only serves SIGNED links now (a plain cdn1.suno.ai/<id>.mp3 gets
+// a CloudFront "MissingKey" 403), so the extension uses the exact link Suno's
+// own player uses. It finds it, in order, from: the <audio> element that is
+// playing, the extension's network sniffer, and song data the page loaded
+// (captured by suno-hook.js). The download goes through the normal
+// RELAY_DOWNLOAD message, so no background change is needed. Only download
+// songs you made or have the rights to.
 //
 // Every page-specific guess lives in CFG so a Suno layout change is a
 // one-line fix.
@@ -24,8 +27,7 @@
   const CFG = {
     songHref: new RegExp("/song/(" + UUID + ")", "i"),
     audioSrc: new RegExp("suno\\.(?:ai|com)/(?:[\\w-]+/)?(" + UUID + ")\\.(?:mp3|m4a)", "i"),
-    cdn: "https://cdn1.suno.ai/",
-    pageBase: "https://suno.com/song/",
+    hostOk: /(^|\.)suno\.(ai|com)$/i,
     prefsKey: "vgSunoPrefs",
     scanDelayMs: 250,
     maxRowClimb: 8,
@@ -293,19 +295,86 @@
     menu.style.top = top + "px";
   }
 
+  // ---- finding the real (signed) audio link --------------------------------
+
+  const known = new Map();   // song id -> { url, title } from the page's own API data
+
+  function suno(u) {
+    try { const x = new URL(u); return x.protocol === "https:" && CFG.hostOk.test(x.hostname); } catch (e) { return false; }
+  }
+
+  window.addEventListener("message", (e) => {
+    const d = e.data;
+    if (e.source !== window || !d || d.source !== "vg-suno-hook" || !Array.isArray(d.clips)) return;
+    for (const c of d.clips.slice(0, 1000)) {
+      if (!c || typeof c.id !== "string" || !suno(c.url)) continue;
+      known.set(c.id.toLowerCase(), { url: c.url, title: typeof c.title === "string" ? c.title : "" });
+    }
+  });
+
+  function liveAudioUrl(id) {
+    for (const a of document.querySelectorAll("audio")) {
+      const src = a.currentSrc || a.src || "";
+      if (/^https?:/i.test(src) && src.toLowerCase().includes(id)) return src;
+    }
+    return "";
+  }
+
+  function sniffedUrl(id) {
+    return new Promise((resolve) => {
+      if (!alive()) { resolve(""); return; }
+      try {
+        chrome.runtime.sendMessage({ type: "GET_ALL_VIDEOS" }, (resp) => {
+          if (chrome.runtime.lastError || !resp) { resolve(""); return; }
+          let best = null;
+          for (const t of resp.tabs || []) {
+            let same = false;
+            try { same = new URL(t.url).origin === location.origin; } catch (e) { /* skip */ }
+            if (!same) continue;
+            for (const it of t.items || []) {
+              if (!it || !it.url || !it.url.toLowerCase().includes(id) || !/^https?:/i.test(it.url)) continue;
+              if (!best || (it.timestamp || 0) > (best.timestamp || 0)) best = it;
+            }
+          }
+          resolve(best ? best.url : "");
+        });
+      } catch (e) { resolve(""); }
+    });
+  }
+
+  async function resolveStream(id) {
+    const live = liveAudioUrl(id);
+    if (live) return { url: live, via: "player" };
+    const sn = await sniffedUrl(id);
+    if (sn) return { url: sn, via: "sniffer" };
+    const k = known.get(id);
+    if (k && k.url) return { url: k.url, via: "page data" };
+    return null;
+  }
+
+  function extOf(url) {
+    try { const m = /\.(mp3|m4a|opus|wav|ogg|aac)$/i.exec(new URL(url).pathname); return m ? m[1].toLowerCase() : "mp3"; }
+    catch (e) { return "mp3"; }
+  }
+
+  const NEEDS_PLAY = "Play this song for a second first so Suno hands over its link, then click again.";
+
   // ---- sending -------------------------------------------------------------
 
-  function relay(song, actionId) {
+  async function relay(song, actionId) {
+    if (!alive()) return { ok: false, error: "Extension was updated. Reload this tab." };
+    const stream = await resolveStream(song.id);
+    if (!stream) return { ok: false, needsPlay: true, error: NEEDS_PLAY };
+    const a = actionById(actionId);
+    const title = song.title || (known.get(song.id) || {}).title || "";
+    const base = cleanName(title) || ("Suno " + song.id.slice(0, 8));
     return new Promise((resolve) => {
-      if (!alive()) { resolve({ ok: false, error: "Extension was updated. Reload this tab." }); return; }
-      const a = actionById(actionId);
-      const base = cleanName(song.title) || ("Suno " + song.id.slice(0, 8));
       try {
         chrome.runtime.sendMessage({
           type: "RELAY_DOWNLOAD",
-          url: CFG.cdn + song.id + ".mp3",
-          pageUrl: CFG.pageBase + song.id,
-          filename: base + ".mp3",
+          url: stream.url,
+          pageUrl: location.href,
+          filename: base + "." + extOf(stream.url),
           target_format: a.fmt,
           skipList: true,
         }, (resp) => {
@@ -333,18 +402,20 @@
   }
 
   async function runMany(songs, actionId) {
-    let ok = 0, dup = 0, fail = 0, firstErr = "";
+    let ok = 0, dup = 0, fail = 0, needPlay = 0, firstErr = "";
     for (const s of songs) {
       const resp = await relay(s, actionId);
       if (resp && resp.ok) { if (resp.duplicate_of) dup++; else ok++; }
+      else if (resp && resp.needsPlay) { needPlay++; continue; }
       else { fail++; if (!firstErr) firstErr = (resp && resp.error) || ""; if (/not running|paired|reload/i.test(firstErr)) break; }
       await new Promise((r) => setTimeout(r, CFG.staggerMs));
     }
     const bits = [];
     if (ok) bits.push(ok + " sent");
     if (dup) bits.push(dup + " sent again");
+    if (needPlay) bits.push(needPlay + " need playing once first");
     if (fail) bits.push(fail + " failed" + (firstErr ? " (" + firstErr + ")" : ""));
-    toast(bits.join(", ") || "Nothing sent", !!fail && !ok);
+    toast(bits.join(", ") || "Nothing sent", (!!fail || !!needPlay) && !ok);
   }
 
   // ---- what song is this? --------------------------------------------------
@@ -509,5 +580,5 @@
   });
 
   // Test hook (read-only helpers); harmless on the real page.
-  window.__vgSunoDebug = { CFG, ACTIONS, collectVisible, nowPlayingTarget, wireRows, prefs };
+  window.__vgSunoDebug = { CFG, ACTIONS, collectVisible, nowPlayingTarget, wireRows, prefs, known, resolveStream };
 })();
