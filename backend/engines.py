@@ -1261,6 +1261,85 @@ def probe_playlist(url, headers=None, start=0, limit=200):
     }
 
 
+# ---------------------------------------------------------------- streamlink
+_STREAMLINK_CMD_CACHE = None
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def find_streamlink():
+    """Command prefix that runs Streamlink, as a list, or None when it is not
+    installed. A found command is cached; a miss is re-checked every call so
+    installing Streamlink while the app is open starts working immediately.
+
+    Search order:
+      0. runtime/ folders (streamlink.exe, streamlink/bin/streamlink.exe,
+         streamlink/streamlink.exe), the same places ffmpeg and deno live
+      1. System PATH via shutil.which
+      2. Scripts/ next to the running Python (a venv that was not activated)
+      3. The Windows installer's folders under Program Files
+      4. `python -m streamlink` when the package is importable (source runs
+         only; a frozen exe cannot run -m)
+    """
+    global _STREAMLINK_CMD_CACHE
+    if _STREAMLINK_CMD_CACHE:
+        return list(_STREAMLINK_CMD_CACHE)
+
+    def _found(cmd, how):
+        global _STREAMLINK_CMD_CACHE
+        _STREAMLINK_CMD_CACHE = list(cmd)
+        log(f"streamlink resolved {how}: {cmd[0]}")
+        return list(cmd)
+
+    for d in _binary_search_dirs():
+        for rel in ("streamlink.exe", "streamlink/bin/streamlink.exe",
+                    "streamlink/streamlink.exe"):
+            try:
+                c = d / rel
+                if c.is_file():
+                    return _found([str(c)], "in runtime")
+            except OSError:
+                continue
+
+    which = shutil.which("streamlink")
+    if which:
+        return _found([which], "via PATH")
+
+    py = Path(sys.executable).parent
+    for c in (py / "Scripts" / "streamlink.exe", py / "streamlink.exe",
+              Path(sys.prefix) / "Scripts" / "streamlink.exe"):
+        try:
+            if c.is_file():
+                return _found([str(c)], "next to python")
+        except OSError:
+            continue
+
+    for env in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = os.environ.get(env)
+        if not base:
+            continue
+        for rel in ("Streamlink/bin/streamlink.exe",
+                    "Programs/Streamlink/bin/streamlink.exe"):
+            try:
+                c = Path(base) / rel
+                if c.is_file():
+                    return _found([str(c)], "in install folder")
+            except OSError:
+                continue
+
+    if not getattr(sys, "frozen", False):
+        try:
+            import importlib.util
+            if importlib.util.find_spec("streamlink") is not None:
+                return _found([sys.executable, "-m", "streamlink"], "as python module")
+        except Exception:
+            pass
+    return None
+
+
+def streamlink_available():
+    return find_streamlink() is not None
+
+
 class StreamlinkEngine:
     """Streamlink CLI wrapper — live/MSE streams (Twitch et al.), Session 8."""
     name = "streamlink"
@@ -1268,9 +1347,14 @@ class StreamlinkEngine:
     def probe(self, url, opts=None):
         """`streamlink --json <url>` -> FormatInfo list. None on failure
         (the router falls through to the next engine)."""
+        sl = find_streamlink()
+        if sl is None:
+            log("streamlink probe skipped: streamlink is not installed")
+            return None
         try:
-            r = subprocess.run(["streamlink", "--json", url],
-                               capture_output=True, timeout=30)
+            r = subprocess.run(sl + ["--json", url],
+                               capture_output=True, timeout=30,
+                               creationflags=_NO_WINDOW)
             if r.returncode != 0:
                 return None
             data = json.loads(r.stdout.decode("utf-8", "replace"))
@@ -1292,9 +1376,15 @@ class StreamlinkEngine:
 
     def download(self, url, format_id, dest: Path, opts, progress_cb):
         quality = format_id or "best"
-        cmd = ["streamlink", "--force", "--output", str(dest), url, quality]
+        sl = find_streamlink()
+        if sl is None:
+            raise RuntimeError("streamlink is not installed. Install Streamlink "
+                               "(streamlink.github.io) or switch this site to yt-dlp "
+                               "in Settings > Engines.")
+        cmd = sl + ["--force", "--output", str(dest), url, quality]
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL)
+                                stderr=subprocess.DEVNULL,
+                                creationflags=_NO_WINDOW)
         try:
             # Poll real file growth for progress; the wrapper's progress_cb
             # raises DownloadCancelled on stop.
@@ -1348,6 +1438,13 @@ def route_for(url: str) -> list:
         cls = _ENGINE_POOL.get(name)
         if cls and name not in disabled and host and \
                 (host == dom or host.endswith("." + dom)):
+            if name == "streamlink" and not streamlink_available():
+                # Downloads never fall through once started, so a rule that
+                # points at a missing Streamlink would fail every job on that
+                # site. Use the normal pool instead.
+                log(f"route: rule for {dom} wants streamlink but it is not "
+                    f"installed; using the default engines")
+                continue
             return [cls()]
     # 2. priority-ordered default pool (twitch-like hosts lead with streamlink)
     names = [n for n in (STATE.get("preferred_engines") or [])
@@ -1355,6 +1452,11 @@ def route_for(url: str) -> list:
     for n in _ENGINE_POOL:
         if n not in names and n not in disabled:
             names.append(n)
+    # A missing Streamlink would only cost a failed probe on every URL, so it
+    # leaves the default pool until it is installed. A per-site rule (above)
+    # still forces it, and then fails with a clear message.
+    if "streamlink" in names and not streamlink_available():
+        names = [n for n in names if n != "streamlink"]
     if host and any(rx.search(host) for rx in TWITCH_LIKE_HOSTS):
         names = sorted(names, key=lambda n: 0 if n == "streamlink" else 1)
     return [ _ENGINE_POOL[n]() for n in names ] or [YtDlpEngine()]

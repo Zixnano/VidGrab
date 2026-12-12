@@ -868,12 +868,19 @@ class SettingsDialog(QDialog):
                     import yt_dlp
                     local = yt_dlp.version.__version__
                 else:
-                    if _shutil.which("streamlink") is None:
-                        lines.append("streamlink: not found on PATH (downloads will use another engine)")
+                    from engines import find_streamlink
+                    sl = find_streamlink()
+                    if sl is None:
+                        lines.append("streamlink: not installed (only needed for live "
+                                     "streams like Twitch; other downloads use yt-dlp). "
+                                     "To add it: pip install streamlink, or install it "
+                                     "from streamlink.github.io, then press Check again.")
                         continue
-                    r = _sp.run(["streamlink", "--version"],
-                                capture_output=True, text=True, timeout=15)
+                    r = _sp.run(sl + ["--version"],
+                                capture_output=True, text=True, timeout=15,
+                                creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
                     local = (r.stdout or r.stderr).strip().splitlines()[0]
+                    local = local.replace("streamlink", "").strip() or local
                 latest = None
                 try:
                     p = requests.get(f"https://pypi.org/pypi/{name}/json",
@@ -882,7 +889,9 @@ class SettingsDialog(QDialog):
                 except Exception:
                     pass
                 if latest and version_key(latest) != version_key(local):
-                    lines.append(f"{name}: local {local}, latest {latest} — update available")
+                    lines.append(f"{name}: local {local}, latest {latest} — update available"
+                                 + (" (use Update yt-dlp, it applies on next launch)"
+                                    if name == "yt-dlp" else ""))
                 else:
                     lines.append(f"{name}: {local}" + ("" if latest else " (latest unknown)"))
             except Exception as e:
