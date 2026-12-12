@@ -951,6 +951,18 @@ def _download_segment(job, url, idx, start, end, headers, part_path, cancel=None
                 if cancel is not None:
                     cancel.set()
                 return
+            if r.status_code in (403, 416):
+                # 416: the size from the HEAD probe was larger than the real
+                # file, so this segment starts past the end. 403: the host
+                # refuses parallel/ranged connections (common on book and
+                # file-locker sites). Neither means the file can't be had:
+                # fall back to one plain stream, same as the 200 case above.
+                log(f"job {job.get('id')}: segment {idx} got HTTP {r.status_code}, "
+                    f"will retry as single-stream")
+                job["_segments_range_fail"] = True
+                if cancel is not None:
+                    cancel.set()
+                return
             if r.status_code != 206:
                 _log_http_failure(job.get("id"), r, f"segment {idx} GET")
                 raise RuntimeError(f"segment {idx} got HTTP {r.status_code}, expected 206")
