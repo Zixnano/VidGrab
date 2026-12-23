@@ -2,6 +2,7 @@
 import json
 import sys
 import types
+import settings as _real_settings
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 @pytest.fixture()
 def jm(tmp_path, monkeypatch):
     st = types.ModuleType("settings")
+    st.__getattr__ = lambda n: getattr(_real_settings, n)  # anything not stubbed
     st.STATE = {"rules": [], "file_types_overrides": {}, "output_dir": str(tmp_path)}
     st.JOBS_PATH = tmp_path / "jobs.json"
     st.category_for = lambda f: "Video"

@@ -193,7 +193,7 @@ async function refreshRecent() {
   try {
     const { apiToken } = await chrome.storage.local.get("apiToken");
     if (!apiToken) { box.style.display = "none"; return; }
-    const res = await fetch(`${BACKEND_BASE}/jobs`, { headers: { "X-API-Token": apiToken } });
+    const res = await fetch(`${BACKEND_BASE}/jobs?limit=25`, { headers: { "X-API-Token": apiToken } });
     if (!res.ok) { box.style.display = "none"; return; }
     // Keep the id (the object key) so a row can ask the app to open its folder.
     const jobsObj = await res.json();
@@ -206,7 +206,7 @@ async function refreshRecent() {
       const pct = j.size_total ? Math.min(100, Math.round(100 * (j.size_done || 0) / j.size_total))
                                : (j.status === "done" ? 100 : 0);
       const row = document.createElement("div");
-      row.className = "rjob" + (j.status === "error" ? " err" : "");
+      row.className = "rjob" + (j.status === "error" ? " err" : "") + (j.status === "done" ? " done" : "");
       const name = document.createElement("span");
       name.className = "rname"; name.textContent = j.filename || j.url; name.title = j.filename || "";
       const bar = document.createElement("div");
@@ -227,7 +227,37 @@ async function refreshRecent() {
       const right = document.createElement("span");
       right.textContent = j.status === "downloading" ? (j.speed || "") : fmtB(j.size_total);
       meta.appendChild(stat); meta.appendChild(right);
+      row.dataset.job = j._id;
       row.appendChild(name); row.appendChild(bar); row.appendChild(meta);
+      if (j.status === "error") {
+        // Say why it failed, and let the status word retry it.
+        const why = document.createElement("div");
+        why.className = "rwhy";
+        const raw = String(j.error || "");
+        // [pattern, plain label, needs a fresh visit to the source page]
+        const known = [[/sign in|log ?in|401|403|forbidden|not a bot|private/i, "Login or fresh link needed", true],
+          [/404|410|expired|not found|unavailable|removed/i, "Link expired or file removed", true],
+          [/geo|your country|region/i, "Blocked in your region", false],
+          [/429|rate.?limit|too many/i, "Site is rate limiting. Retry later", false],
+          [/disk|no space/i, "Disk is full", false],
+          [/timed? ?out|connection|network|resolve|reset/i, "Network problem", false]].find(([re]) => re.test(raw));
+        why.textContent = known ? known[1] : raw.slice(0, 140) || "No reason recorded";
+        why.title = j.error || "";
+        row.appendChild(why);
+        const page = j.page_url || j.referer;
+        if (known?.[2] && /^https?:/i.test(page || "")) {
+          const open = document.createElement("button");
+          open.type = "button"; open.textContent = "Open source page";
+          open.addEventListener("click", () => chrome.tabs.create({ url: page }));
+          row.appendChild(open);
+        }
+        stat.textContent = "error · retry";
+        stat.classList.add("link");
+        stat.addEventListener("click", async () => {
+          await fetch(`${BACKEND_BASE}/resume/${j._id}`, { method: "POST", headers: { "X-API-Token": apiToken } }).catch(() => {});
+          refreshRecent();
+        });
+      }
       list.appendChild(row);
     }
     box.style.display = "block";

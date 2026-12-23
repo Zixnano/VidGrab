@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 def _load_helper():
-    src = (Path(__file__).parents[1] / "gui_qt.py").read_text(encoding="utf-8")
+    src = (Path(__file__).parents[1] / "gui_table.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
               and n.name == "_progress_pct")

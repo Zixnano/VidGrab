@@ -44,3 +44,43 @@ pre.log { max-height: 220px; overflow: auto; font-size: 10px; background: var(--
 .prev .pp { display: inline-block; padding: 3px 12px; border-radius: 999px; background: var(--pac, var(--ac)); color: var(--pon, var(--on-ac)); font-size: 12px; font-weight: 600; }
 .sw { display: inline-block; width: 14px; height: 14px; border-radius: 3px; border: 1px solid var(--bd-hi); vertical-align: -3px; margin-right: 3px; }
 kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--bd-hi); border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; background: var(--elev); }
+
+/* ---- 4.7 streamline ---- */
+:root { --r: 12px; }
+.hdr { padding-bottom: 6px; }
+.hdr small { display: none; }
+.tabs { gap: 4px; border: 0; background: var(--panel); border-radius: var(--r); padding: 3px; }
+.tabs .tab { flex: 1; border: 0; border-radius: 9px; padding: 6px 4px; }
+.tabs .tab.active { background: var(--elev); color: var(--tx); box-shadow: inset 0 0 0 1px var(--bd-hi); }
+#status { padding: 4px 10px; font-size: 11px; background: transparent; }
+#recent h2 { font-size: 11px; color: var(--mu); margin: 6px 2px; }
+#recentList { background: var(--panel); border-radius: var(--r); overflow: hidden; }
+#recentList .rjob { border: 0; border-bottom: 1px solid var(--bd); border-radius: 0; margin: 0; padding: 6px 10px; background: none; }
+#recentList .rjob:last-child { border-bottom: 0; }
+#recentList .rname { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#recentList .rjob.done .rbar { display: none; }
+#recentList .rbar { height: 2px; margin: 3px 0; }
+#recentList .rwhy { font-size: 11px; color: var(--mu); overflow-wrap: anywhere; }
+#recentList .link { cursor: pointer; }
+#filterPanel { border: 0; background: none; padding: 4px 0; }
+button { border-radius: 9px; }
+
+/* ---- handheld shell (mirrors the app's shell colors) ---- */
+html { background: linear-gradient(var(--sh-top, #3a3c40), var(--sh-body, #2b2d30) 45%, var(--sh-bottom, #1c1d20)); }
+body.vgskin { margin: 26px 10px 14px; border: 5px solid var(--sh-bezel, #0e0f11); border-radius: 16px; background: var(--bg); box-shadow: 0 0 0 1px var(--sh-edge, #111); }
+body.vgskin::before { content: "POWER"; position: absolute; top: 8px; right: 30px; font: 700 9px sans-serif; letter-spacing: 1px; color: var(--sh-label, #999); }
+body.vgskin::after { content: ""; position: absolute; top: 8px; right: 14px; width: 10px; height: 10px; border-radius: 50%; background: var(--sh-led, #5fd06a); box-shadow: 0 0 6px var(--sh-led, #5fd06a); }
+#vgnav { gap: 4px; }
+#vgnav button { flex: 1; display: flex; align-items: center; justify-content: center; gap: 4px; padding: 7px 2px; background: var(--panel); border: 1px solid var(--bd); }
+#vgnav button[aria-selected="true"] { background: var(--ac-dim); border-color: var(--ac); color: var(--tx); }
+.kinds { display: flex; gap: 6px; margin: 6px 0; }
+.kinds button { flex: 1; border-radius: 99px; padding: 6px; background: var(--panel); color: var(--tx-soft); border: 1px solid var(--bd); }
+.kinds button.on { background: var(--ac-dim); color: var(--tx); }
+#filterPanel > label:not(.tiny) { display: none; }
+.vgthumb { width: 56px; height: 36px; object-fit: cover; border-radius: 6px; flex: none; }
+#recentList .rjob.has-thumb { display: grid; grid-template-columns: 56px minmax(0, 1fr); column-gap: 8px; }
+#recentList .rjob.has-thumb > :not(.vgthumb) { grid-column: 2; }
+#recentList .rjob.has-thumb > .vgthumb { grid-row: 1 / span 4; }
+
+html { min-height: 100%; background-repeat: no-repeat; background-color: var(--sh-bottom, #1c1d20); }
+#vgnav button { border-radius: 9px; }

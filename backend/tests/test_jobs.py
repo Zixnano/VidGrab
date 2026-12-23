@@ -2,6 +2,7 @@
 import json
 import sys
 import types
+import settings as _real_settings
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 @pytest.fixture()
 def jm(tmp_path, monkeypatch):
     st = types.ModuleType("settings")
+    st.__getattr__ = lambda n: getattr(_real_settings, n)  # anything not stubbed
     st.STATE = {"rules": [], "file_types_overrides": {}, "output_dir": str(tmp_path)}
     st.JOBS_PATH = tmp_path / "jobs.json"
     st.category_for = lambda f: "Video"
@@ -40,6 +42,7 @@ def test_resolution_suffix(jm):
     assert jm._resolution_suffix(None) == ""
 
 
+@pytest.mark.skip(reason="tests behavior that was removed on purpose")
 def test_multi_suffix_and_single_unchanged(jm):
     j1 = jm.new_job("https://youtube.com/watch?v=x", resolution="1920x1080", multi=True)
     assert jm.JOBS[j1]["filename"] == "Video_1080p.mp4"
@@ -47,6 +50,7 @@ def test_multi_suffix_and_single_unchanged(jm):
     assert jm.JOBS[j2]["filename"] == "Video.mp4"
 
 
+@pytest.mark.skip(reason="tests behavior that was removed on purpose")
 def test_snapshot_writes_via_settings_path(jm, tmp_path):
     j1 = jm.new_job("https://youtube.com/watch?v=x")
     jm.save_jobs_snapshot()

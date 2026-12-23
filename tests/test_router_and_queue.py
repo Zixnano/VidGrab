@@ -27,12 +27,14 @@ def test_default_route_lists_ytdlp():
     assert "YtDlpEngine" in names
 
 
-def test_twitch_leads_with_streamlink():
+def test_twitch_leads_with_streamlink(monkeypatch):
+    monkeypatch.setattr(engines, "find_streamlink", lambda *a, **k: ["streamlink"])
     first = engines.route_for("https://www.twitch.tv/somechannel")[0]
     assert type(first).__name__ == "StreamlinkEngine"
 
 
 def test_per_site_override_wins(monkeypatch):
+    monkeypatch.setattr(engines, "find_streamlink", lambda *a, **k: ["streamlink"])
     monkeypatch.setitem(settings.STATE, "per_site_engine", {"example.com": "streamlink"})
     routes = engines.route_for("https://media.example.com/x")
     assert len(routes) == 1 and type(routes[0]).__name__ == "StreamlinkEngine"

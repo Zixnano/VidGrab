@@ -40,7 +40,10 @@ def theme():
             "border_hi", "text", "text_soft", "text_muted", "text_dim", "accent",
             "accent_dim", "text_on_accent", "success", "warning", "error", "info",
             "radius", "font", "font_mono")
-    return jsonify({k: pal[k] for k in keys if k in pal})
+    from routes_skin import shell_colors
+    out = {k: pal[k] for k in keys if k in pal}
+    out["shell"] = shell_colors()
+    return jsonify(out)
 
 @settings_bp.route("/logs", methods=["GET"])
 def logs_endpoint():

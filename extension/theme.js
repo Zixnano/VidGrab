@@ -14,6 +14,9 @@
     if (!t) return;
     const root = document.documentElement.style;
     for (const [k, v] of Object.entries(MAP)) if (t[k]) root.setProperty(v, t[k]);
+    const SHELL = { top: "--sh-top", body: "--sh-body", bottom: "--sh-bottom", edge: "--sh-edge",
+      bezel: "--sh-bezel", power_led: "--sh-led", button_labels: "--sh-label" };
+    for (const [k, v] of Object.entries(SHELL)) if (t.shell?.[k]) root.setProperty(v, t.shell[k]);
   }
   async function load() {
     try {
