@@ -1,10 +1,11 @@
-"""Top-bar menus for the newer features, and the List / Grid view of the downloads."""
-import json, queue, threading
+"""Top-bar menus for the newer features, and the List / Grid / Cards views of the downloads."""
+import json, queue, threading, time
 from pathlib import Path
 from PySide6.QtCore import Qt, QSize, QRect, QTimer
 from PySide6.QtGui import QPainter, QPixmap, QColor, QPalette, QShortcut, QKeySequence
 from PySide6.QtWidgets import (QListView, QStackedWidget, QStyledItemDelegate, QStyle, QToolButton,
-                               QAbstractItemView, QButtonGroup, QWidget, QHBoxLayout)
+                               QAbstractItemView, QButtonGroup, QWidget, QHBoxLayout, QVBoxLayout,
+                               QScroller)
 import settings, gui_stickers, gui_v15, gui_vault
 from logging_setup import log
 
@@ -51,7 +52,7 @@ class CardDelegate(QStyledItemDelegate):
         self.model, self.thumbs = model, thumbs
 
     def sizeHint(self, *_):
-        return CARD
+        return getattr(self.parent(), "cell", CARD)
 
     def paint(self, p, option, index):
         if not 0 <= index.row() < len(self.model.items):
@@ -67,7 +68,7 @@ class CardDelegate(QStyledItemDelegate):
         p.setPen(accent if selected else Qt.NoPen)
         p.setBrush(fill)
         p.drawRoundedRect(card, 10, 10)
-        art = QRect(card.x() + 6, card.y() + 6, card.width() - 12, 92)
+        art = QRect(card.x() + 6, card.y() + 6, card.width() - 12, card.height() - 54)
         name = str(job.get("filename") or job.get("url") or "")
         pix = self.thumbs.get(job)
         if pix:
@@ -122,6 +123,20 @@ class GridView(QListView):
         self.timer.timeout.connect(lambda: self.thumbs.collect() and self.viewport().update())
         self.timer.start(250)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_cards()
+
+    def fit_cards(self):
+        """Stretch the cards so each row fills the box edge to edge."""
+        width = self.viewport().width() - 1
+        if width < 100:
+            return
+        cell = QSize(width // max(1, width // CARD.width()), CARD.height())
+        if cell != getattr(self, "cell", None):
+            self.cell = cell
+            self.setGridSize(cell)
+
     def paintEvent(self, event):
         super().paintEvent(event)
         if not self.win.model.items:
@@ -129,48 +144,85 @@ class GridView(QListView):
             p.setPen(self.palette().color(QPalette.Text))
             p.drawText(self.viewport().rect(), Qt.AlignCenter, "Nothing to show here.")
 
+class CardsView(GridView):
+    """Tall cards in one row. Drag or use the wheel to swipe sideways."""
+    def __init__(self, win):
+        super().__init__(win)
+        self.setFlow(QListView.LeftToRight)
+        self.setWrapping(False)
+        self.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setDragEnabled(False)
+        self.setMinimumHeight(180)
+        QScroller.grabGesture(self.viewport(), QScroller.LeftMouseButtonGesture)
+
+    def fit_cards(self):
+        height = self.viewport().height() - 4
+        if height < 100:
+            return
+        cell = QSize(max(150, min(300, int(height * 0.64))), height)
+        if cell != getattr(self, "cell", None):
+            self.cell = cell
+            self.setGridSize(cell)
+
+    def wheelEvent(self, e):
+        delta = e.angleDelta().y() or e.angleDelta().x()
+        bar = self.horizontalScrollBar()
+        bar.setValue(bar.value() - delta)
+        e.accept()
+
 def _view_file():
     return Path(settings.HOME) / "view.json"
 
 def _add_views(win):
     at = win.split.indexOf(win.table)
-    stack, grid = QStackedWidget(), GridView(win)
-    win.split.insertWidget(at, stack)
+    stack, grid, cards = QStackedWidget(), GridView(win), CardsView(win)
+    holder = QWidget()
+    holder.setObjectName("Plain")
+    column = QVBoxLayout(holder)
+    column.setContentsMargins(0, 0, 0, 0)
+    column.setSpacing(4)
+    switch = QWidget()
+    bar = QHBoxLayout(switch)
+    bar.setContentsMargins(0, 0, 0, 0)
+    bar.setSpacing(2)
+    bar.addStretch(1)
+    switch.setStyleSheet("QToolButton { padding: 1px 8px; border: 1px solid transparent; border-radius: 6px; }"
+                         "QToolButton:checked { border-color: palette(highlight); }")
+    column.addWidget(switch)
+    column.addWidget(stack, 1)
+    win.split.insertWidget(at, holder)
     stack.addWidget(win.table)
     stack.addWidget(grid)
-    win.view_stack, win.grid_view = stack, grid
-    # The top-right corner of the menu bar: always visible, never squeezes the toolbar.
-    corner = QWidget(win.menuBar())     # parented, or PySide deletes it on return
-    win.view_corner = corner
-    bar = QHBoxLayout(corner)
-    bar.setContentsMargins(0, 1, 8, 1)
-    bar.setSpacing(2)
-    corner.setStyleSheet("QToolButton { padding: 1px 8px; border: 1px solid transparent; border-radius: 6px; }"
-                         "QToolButton:checked { border-color: palette(highlight); }")
+    stack.addWidget(cards)
+    win.view_stack, win.grid_view, win.cards_view = stack, grid, cards
     group, buttons = QButtonGroup(win), []
 
     def show(mode):
+        mode = int(mode) % 3
         stack.setCurrentIndex(mode)
         buttons[mode].setChecked(True)
         try:
-            _view_file().write_text(json.dumps({"grid": bool(mode)}), "utf-8")
+            _view_file().write_text(json.dumps({"grid": mode == 1, "mode": mode}), "utf-8")
         except OSError as e:
             log(f"view: {e}")
 
-    for i, (text, tip) in enumerate((("☰ List", "List view (Ctrl+G switches)"), ("▦ Grid", "Grid view (Ctrl+G switches)"))):
+    for i, (text, tip) in enumerate(((("☰ List", "List view (Ctrl+G switches)")),
+                                     ("▦ Grid", "Grid view (Ctrl+G switches)"),
+                                     ("▯ Cards", "Card view (Ctrl+G switches)"))):
         b = QToolButton()
         b.setText(text); b.setToolTip(tip); b.setCheckable(True)
         b.clicked.connect(lambda _=False, i=i: show(i))
         group.addButton(b); buttons.append(b); bar.addWidget(b)
-    win.menuBar().setCornerWidget(corner, Qt.TopRightCorner)
-    corner.show()
     try:
-        saved = bool(json.loads(_view_file().read_text("utf-8")).get("grid"))
-    except (OSError, ValueError, AttributeError):
-        saved = False
-    show(int(saved))
+        data = json.loads(_view_file().read_text("utf-8"))
+        saved = int(data.get("mode", bool(data.get("grid"))))
+    except (OSError, ValueError, TypeError, AttributeError):
+        saved = 0
+    show(saved)
     win.set_view = show
-    QShortcut(QKeySequence("Ctrl+G"), win).activated.connect(lambda: show(1 - stack.currentIndex()))
+    QShortcut(QKeySequence("Ctrl+G"), win).activated.connect(lambda: show(stack.currentIndex() + 1))
 
 def _add_menus(win):
     bar = win.menuBar()
@@ -188,9 +240,28 @@ def _add_menus(win):
     shell.addAction("Shell on / off\tCtrl+Shift+S").triggered.connect(lambda _=False: win.toggle_shell())
     shell.addAction("Stickers…").triggered.connect(lambda _=False: gui_stickers.sticker_menu(win))
 
+def _add_welcome(win):
+    import gui_welcome       # imported here so a bad art file cannot stop the app
+    gui_welcome.install_welcome(win)
+
+def _add_tools(win):
+    import gui_search, gui_undo
+    win._undo = gui_undo.Undo(win)
+    gui_search.install_search(win)
+
+def _add_extras(win):
+    import gui_look
+    gui_look.install_extras(win)
+
 def install(win):
-    for part in (_add_views, _add_menus):     # one failing must not hide the other
+    started, failed = time.perf_counter(), []
+    for part in (_add_views, _add_menus, _add_welcome, _add_tools, _add_extras):     # one failing must not hide the other
         try:
             part(win)
         except Exception as e:
             log(f"view: {part.__name__} failed: {e}")
+            failed.append(part.__name__.replace("_add_", ""))
+    win._extra_failures = failed
+    log(f"view: extras ready in {time.perf_counter() - started:.2f}s")
+    if failed:
+        win.statusBar().showMessage("Could not load: " + ", ".join(failed) + " (see log)", 15000)

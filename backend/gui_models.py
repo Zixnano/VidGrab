@@ -1,9 +1,13 @@
 """Table model for the download list."""
 
+from pathlib import Path
+from urllib.parse import urlparse
+
 from PySide6.QtCore import QAbstractTableModel, QMimeData, QModelIndex, Qt, QUrl
 from PySide6.QtGui import QColor
 
 import gui_palette
+import media_info
 from failures import failure_label
 from gui_common import _eta_seconds, _fmt_duration, _retry_text, fmt_bytes, fmt_ts
 from gui_sidebar import _site_icon, _status_icon
@@ -19,6 +23,7 @@ _FIELD_COLS = {
     "completed_ts": (6,), "created_ts": (6,),
     "source_site": (8,), "retry_after": (4,), "retry_count": (4,),
     "error": (4,), "error_kind": (4,), "fail_code": (4,),
+    "dest": (9, 11, 13, 14), "url": (12,),
 }
 
 
@@ -32,8 +37,31 @@ def _changed_cols(a, b):
     return (min(cols), max(cols)) if cols else None
 
 
+def _extra_text(j, col):
+    """Text for the Type, Added, Folder and Website columns."""
+    dest = str(j.get("dest") or "")
+    if col == 9:
+        return Path(dest or str(j.get("filename") or "")).suffix.lstrip(".").upper()
+    if col == 10:
+        return fmt_ts(j.get("created_ts"))
+    if col == 11:
+        return Path(dest).parent.name if dest else ""
+    if col >= 13:
+        res, seconds = media_info.info(dest) if j.get("status") == "done" else ("", 0)
+        if col == 13:
+            return res
+        if not seconds:
+            return ""
+        m, s = divmod(int(seconds), 60)
+        h, m = divmod(m, 60)
+        return f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}"
+    host = urlparse(str(j.get("url") or "")).netloc
+    return host[4:] if host.startswith("www.") else host
+
+
 class DownloadModel(QAbstractTableModel):
-    HEADERS = ["Name", "Size", "Progress", "Speed", "Status", "Category", "Completed", "ETA", "Source"]
+    HEADERS = ["Name", "Size", "Progress", "Speed", "Status", "Category", "Completed", "ETA", "Source",
+               "Type", "Added", "Folder", "Website", "Resolution", "Duration"]
 
     def __init__(self, parent_window=None):
         super().__init__()
@@ -77,6 +105,12 @@ class DownloadModel(QAbstractTableModel):
             return None
         j = self.items[index.row()]
         col = index.column()
+        if col >= 9:          # optional columns, off until toggled on
+            if role == Qt.DisplayRole:
+                return _extra_text(j, col)
+            if role == Qt.ForegroundRole:
+                return QColor(gui_palette.SOFT)
+            return None
         if role == Qt.DecorationRole and col == 0:
             return _status_icon(j.get("status"))
         if role == Qt.DecorationRole and col == 8:

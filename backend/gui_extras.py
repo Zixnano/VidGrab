@@ -1,9 +1,9 @@
-"""Attaches stickers to the shell, plus the UI snapshot shortcut."""
+"""Status bar buttons (shell, stickers) and the UI snapshot shortcut."""
 import time
 from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QShortcut, QKeySequence
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QToolButton, QApplication
 import settings, gui_stickers
 from logging_setup import log
 
@@ -26,6 +26,12 @@ def install(win):
         if getattr(win, "_vg_extras", False):
             return
         win._vg_extras = True
+        for text, tip, fn in (("◐ Shell", "Shell on / off (Ctrl+Shift+S)", lambda b: win.toggle_shell()),
+                              ("★ Sticker", "Stickers for the shell", lambda b: gui_stickers.sticker_menu(win, b))):
+            b = QToolButton()
+            b.setText(text); b.setToolTip(tip)
+            b.clicked.connect(lambda _=False, b=b, fn=fn: fn(b))
+            win.statusBar().addPermanentWidget(b)
         # Application-wide so it also works while a dialog is open.
         s = QShortcut(QKeySequence("Ctrl+Shift+P"), win)
         s.setContext(Qt.ApplicationShortcut)

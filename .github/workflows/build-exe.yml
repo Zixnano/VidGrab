@@ -31,6 +31,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Startup check
+        run: python check_startup.py
+
       - name: Download and bundle ffmpeg
         shell: pwsh
         run: |

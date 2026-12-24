@@ -38,6 +38,7 @@ from logging_setup import log
 
 import gui_palette
 import gui_common
+import media_info
 from gui_palette import _sync_palette
 from gui_common import (
     _eta_seconds, _path_for, _retry_text, _settings_cache, BACKEND_BASE, fmt_bytes, fmt_ts,
@@ -49,7 +50,7 @@ from gui_table import (
     _BottomPane, _copy_files_to_clipboard, _detail_info, _ffmpeg_dir, _playlist_dir_for,
     DownloadTable, ProgressDelegate,
 )
-from gui_models import DownloadModel
+from gui_models import DownloadModel, _extra_text
 from gui_selection import ACTIONS, SelectionPane
 from failures import source_action
 from link_watch import downloadable_link
@@ -60,6 +61,7 @@ from gui_playlist_picker import PlaylistPickerDialog
 from gui_settings_dialog import _COMPONENT_WORKERS, BandwidthProfilesDialog, SettingsDialog
 from gui_dialogs import _fade_dialog, _fade_widget, HelpDialog, PairDialog, UpdateDialog, WhatsNewDialog
 from gui_fit import apply_app_qss, install_fit
+from gui_responsive import ColumnFit, PaneFit
 
 
 # --- Supervisor Architecture (contract v3): sentinel markers + state ----
@@ -856,6 +858,8 @@ class MainWindow(QMainWindow):
         self._hdr_timer.timeout.connect(self._save_header_state)
         hh.sectionResized.connect(lambda *_: self._hdr_timer.start(800))
         hh.sectionMoved.connect(lambda *_: self._hdr_timer.start(800))
+        # Columns fit the window; right-click the header to toggle them.
+        self._cols = ColumnFit(self.table, _read_gui_state, _write_gui_state)
         self.table.setShowGrid(False)
         self.table.setDragDropMode(QAbstractItemView.DragOnly)
         self.table.doubleClicked.connect(self._on_double_click)
@@ -910,6 +914,7 @@ class MainWindow(QMainWindow):
         _bl.addWidget(self.detail_pane, 1)
         _bl.addWidget(self.selection_pane, 1)
         self.split.addWidget(self._bottom)
+        self._panes = PaneFit(self)
         self.split.setStretchFactor(0, 1)
         self.split.setStretchFactor(1, 0)
         self._bottom.setVisible(False)
@@ -1197,8 +1202,8 @@ class MainWindow(QMainWindow):
                 w.setVisible(log_on)
         table = getattr(self, "table", None)
         if table is not None:
-            table.setColumnHidden(7, big)   # ETA
-            table.setColumnHidden(8, big)   # Source
+            self._cols.forced = {7, 8} if big else set()   # ETA, Source
+            self._cols.fit()
         self._apply_toolbar_text()
 
     def _apply_toolbar_text(self):
@@ -1230,7 +1235,7 @@ class MainWindow(QMainWindow):
     _COL_MIN = {0: 160, 1: 60, 2: 100, 3: 70, 4: 110, 5: 70, 6: 100, 7: 60, 8: 80}
 
     def _clamp_section(self, logical, old, new):
-        if getattr(self, "_hdr_clamping", False):
+        if getattr(self, "_hdr_clamping", False) or getattr(getattr(self, "_cols", None), "busy", False):
             return
         hh = self.table.horizontalHeader()
         if hh.stretchLastSection() and hh.visualIndex(logical) == hh.count() - 1:
@@ -2064,7 +2069,8 @@ class MainWindow(QMainWindow):
 
     def apply_filter(self, text):
         text = (text or "").lower().strip()
-        src = self.all_items
+        gone = self._undo.hidden() if hasattr(self, "_undo") else set()
+        src = [x for x in self.all_items if x["id"] not in gone] if gone else self.all_items
         f = self.current_filter
         site = self.site_box.currentData() or ""
         days = self.date_box.currentData()
@@ -2127,6 +2133,16 @@ class MainWindow(QMainWindow):
                     return eta if eta is not None else 1e12
                 if c == 8:
                     return (x.get("source_site") or "").lower()
+                if c == 10:
+                    return float(x.get("created_ts") or 0)
+                if c >= 13:   # by number, not by text
+                    res, seconds = media_info.info(x.get("dest"))
+                    if c == 14:
+                        return seconds
+                    w, _, h = res.partition("x")
+                    return int(w or 0) * int(h or 0)
+                if c >= 9:
+                    return _extra_text(x, c).lower()
                 return 0
             src = sorted(src, key=sort_key, reverse=not self._sort_ascending)
         else:
@@ -2179,9 +2195,16 @@ class MainWindow(QMainWindow):
             return
         if QMessageBox.question(self, "Remove", f"Remove {len(items)} job(s)?") != QMessageBox.Yes:
             return
-        for j in items:
+        self._defer_remove([j["id"] for j in items], self.api.delete)
+
+    def _defer_remove(self, ids, call):
+        """Remove with undo; falls back to removing at once."""
+        if hasattr(self, "_undo"):
+            self._undo.defer(ids, call)
+            return
+        for jid in ids:
             try:
-                self.api.delete(j["id"])
+                call(jid)
             except Exception as e:
                 QMessageBox.warning(self, "Error", str(e))
         self.refresh()
@@ -2454,11 +2477,7 @@ class MainWindow(QMainWindow):
             return
         if QMessageBox.question(self, "Remove", "Remove this job?") != QMessageBox.Yes:
             return
-        try:
-            self.api.delete(jid)
-        except Exception as e:
-            QMessageBox.warning(self, "Error", str(e))
-        self.refresh()
+        self._defer_remove([jid], self.api.delete)
 
     def _ctx_delete_file(self):
         """Delete the job AND its file. The backend only deletes inside the
@@ -2472,11 +2491,7 @@ class MainWindow(QMainWindow):
                 f"Delete this job and move its file to the Recycle Bin?\n\n{j.get('filename', '')}",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
-        try:
-            self.api.delete_file(jid)
-        except Exception as e:
-            QMessageBox.warning(self, "Delete job & file", str(e))
-        self.refresh()
+        self._defer_remove([jid], self.api.delete_file)
 
     def open_toolkit(self, job_id=None, path=None):
         """Media Toolkit (visual Trim / Compress / GIF editor). Opens on an
@@ -2630,6 +2645,9 @@ def launch_gui(new_job_hook=None, home_dir=None, show_dialog_hook=None):
     _window = MainWindow()
     _apply_app_icon(_app, _window)
     _window.show()
+    if os.environ.get("VG_SELFTEST"):   # build check: open, settle, report, quit
+        QTimer.singleShot(5000, lambda: _app.exit(
+            1 if getattr(_window, "_extra_failures", ["extras never ran"]) else 0))
     if new_job_hook is not None:
         new_job_hook(_window.new_job_hook())
     if show_dialog_hook is not None:

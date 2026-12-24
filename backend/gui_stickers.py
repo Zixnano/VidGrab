@@ -5,12 +5,12 @@ import json, math, random, time
 from pathlib import Path
 from PySide6.QtCore import Qt, QEvent, QRect, QRectF, QPointF, QTimer
 from PySide6.QtGui import QCursor, QImage, QPainter, QRegion, QTransform, QIcon, QPixmap, QColor, QPen
-from PySide6.QtWidgets import (QWidget, QMenu, QFileDialog, QMessageBox, QDialog, QVBoxLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QApplication, QWidget, QMenu, QFileDialog, QMessageBox, QDialog, QVBoxLayout, QHBoxLayout,
                                QFormLayout, QSlider, QLabel, QPushButton, QColorDialog)
 import settings
 from logging_setup import log
 
-LOOK = ("outline", "tear", "crinkle", "color", "seed")
+LOOK = ("outline", "tear", "crinkle", "color", "seed", "style")
 MIN_SIZE, MAX_SIZE = 30, 600
 
 def _dir():
@@ -60,10 +60,10 @@ def picture(it):
         img = QImage()
         try:
             from PIL import Image
-            from sticker_art import render
+            from sticker_styles import styled
             look = {k: it[k] for k in LOOK if k in it}
             look.setdefault("outline", 0 if it["file"].startswith("st_") else 10)
-            out = render(Image.open(path), **look)
+            out = styled(Image.open(path), look)
             img = QImage(out.tobytes("raw", "RGBA"), out.width, out.height, out.width * 4,
                          QImage.Format_RGBA8888).copy()
         except Exception as e:
@@ -159,6 +159,7 @@ class StickerLayer(QWidget):
         self.setMouseTracking(True)
         self.idle = QTimer(self); self.idle.setSingleShot(True); self.idle.timeout.connect(lambda: self.select(None))
         shell.installEventFilter(self)
+        QApplication.instance().installEventFilter(self)   # click elsewhere deselects
         self.sync()
 
     def save(self):
@@ -218,7 +219,10 @@ class StickerLayer(QWidget):
         self.sync()
 
     def eventFilter(self, obj, e):
-        if e.type() in (QEvent.Resize, QEvent.Show, QEvent.LayoutRequest):
+        if (e.type() == QEvent.MouseButtonPress and self.selected is not None and obj is not self
+                and isinstance(obj, QWidget) and obj.window() is self.window()):
+            self.select(None)
+        if obj is self.parentWidget() and e.type() in (QEvent.Resize, QEvent.Show, QEvent.LayoutRequest):
             self.sync()
         return False
 
@@ -355,7 +359,7 @@ def attach(shell):
     if shell is not None and getattr(shell, "_stickers", None) is None:
         shell._stickers = StickerLayer(shell)
 
-def sticker_menu(win):
+def sticker_menu(win, button=None):
     if win.shell is None:
         win.toggle_shell()
     if win.shell is None:
@@ -375,8 +379,44 @@ def sticker_menu(win):
         sub = m.addMenu("Edit a sticker on the shell")
         for it in layer.items:
             edits[sub.addAction(QIcon(QPixmap.fromImage(picture(it))), "Edit…")] = it
-    picked = m.exec(QCursor.pos())
-    if picked is new:
+    styles, loads = {}, {}
+    layouts_file = _dir() / "layouts.json"
+    try:
+        layouts = json.loads(layouts_file.read_text("utf-8"))
+    except (OSError, ValueError):
+        layouts = {}
+    if layer.items:
+        sub = m.addMenu("Border style")
+        for it in layer.items:
+            one = sub.addMenu(QIcon(QPixmap.fromImage(picture(it))), "Sticker")
+            for name in ("classic", "double", "holographic", "polaroid"):
+                styles[one.addAction(name.title())] = (it, name)
+    keep = m.addAction("Save this layout") if layer.items else None
+    if layouts:
+        sub = m.addMenu("Load a layout")
+        for name in layouts:
+            loads[sub.addAction(name)] = name
+    # The status bar button passes itself; the Shell menu passes nothing.
+    picked = m.exec(QCursor.pos() if button is None else button.mapToGlobal(button.rect().topLeft()))
+    if picked in styles:
+        it, name = styles[picked]
+        it["style"] = name
+        layer.save()
+        layer.sync()
+        layer.update()
+    elif picked is not None and picked is keep:
+        layouts[f"Layout {len(layouts) + 1}"] = layer.items
+        try:
+            layouts_file.write_text(json.dumps(layouts), "utf-8")
+        except OSError as e:
+            log(f"sticker layout: {e}")
+    elif picked in loads:
+        layer.selected = None
+        layer.items = [dict(i) for i in layouts[loads[picked]]]
+        layer.save()
+        layer.sync()
+        layer.update()
+    elif picked is new:
         path, _ = QFileDialog.getOpenFileName(win, "Make a sticker", "", "Pictures (*.png *.jpg *.jpeg *.webp *.gif *.bmp)")
         if path:
             try:
