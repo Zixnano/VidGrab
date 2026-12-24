@@ -968,6 +968,9 @@ class MainWindow(QMainWindow):
         self.version_label = QLabel(f"v{DISPLAY_VERSION} · PySide6 · Flask API")
         status.addPermanentWidget(self.version_label)
         self.setStatusBar(status)
+        import gui_extras, gui_v15
+        gui_extras.install(self)
+        gui_v15.install(self)
         self._apply_blanc()
         menu = self.menuBar()
         menu.setNativeMenuBar(False)
@@ -1983,10 +1986,8 @@ class MainWindow(QMainWindow):
             self.setCentralWidget(self._root)
         self._root.show()
         self._apply_toolbar_text()
-        import gui_extras
-        gui_extras.install(self)
-        import gui_v15
-        gui_v15.install(self)
+        import gui_stickers
+        gui_stickers.attach(self.shell)
 
     def _shell_dpad(self, d):
         if d in ("up", "down"):

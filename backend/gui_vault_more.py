@@ -27,6 +27,8 @@ def tool(name):
 def background(dialog, work, done):
     """Run slow work off the UI thread, then hand (result, error) to done()."""
     box = []
+    title = dialog.windowTitle()
+    dialog.setWindowTitle("Vault · working…")
     def run():
         try:
             box.append((work(), None))
@@ -36,7 +38,7 @@ def background(dialog, work, done):
     timer = QTimer(dialog)
     def poll():
         if box:
-            timer.stop(); done(*box[0])
+            timer.stop(); dialog.setWindowTitle(title); done(*box[0])
     timer.timeout.connect(poll); timer.start(300)
 
 def scenes(path):

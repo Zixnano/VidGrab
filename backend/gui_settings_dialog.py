@@ -276,15 +276,6 @@ class SettingsDialog(QDialog):
         self.auto_mp4 = QCheckBox("Auto-convert downloaded videos to MP4")
         self.auto_mp4.setChecked(bool(s.get("auto_mp4", True)))
         dl.addRow(self.auto_mp4)
-        self.prefer_source_quality = QCheckBox(
-            "Prefer source quality (keep original container/codecs)")
-        self.prefer_source_quality.setChecked(
-            bool(s.get("prefer_source_quality", True)))
-        dl.addRow(self.prefer_source_quality)
-        self.subtitle_languages = QLineEdit(
-            ", ".join(s.get("subtitle_languages", ["en"])))
-        self.subtitle_languages.setPlaceholderText("en, es, ...")
-        dl.addRow("Subtitle languages", self.subtitle_languages)
         self.min_free_space_mb = QSpinBox()
         self.min_free_space_mb.setRange(0, 1_000_000)
         self.min_free_space_mb.setSingleStep(100)
@@ -1120,11 +1111,6 @@ class SettingsDialog(QDialog):
             put("theme_detail_mode", tv.get("theme_detail_mode", "simple"))
             put("animations_enabled",
                                   self.animations_enabled.isChecked())
-            put("prefer_source_quality",
-                                  self.prefer_source_quality.isChecked())
-            langs = [x.strip() for x in
-                     self.subtitle_languages.text().split(",") if x.strip()]
-            put("subtitle_languages", langs or ["en"])
             rules, engines = [], {}
             for row in range(self.rules_table.rowCount()):
                 dom = self.rules_table.item(row, 0)

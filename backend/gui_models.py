@@ -4,6 +4,7 @@ from PySide6.QtCore import QAbstractTableModel, QMimeData, QModelIndex, Qt, QUrl
 from PySide6.QtGui import QColor
 
 import gui_palette
+from failures import failure_label
 from gui_common import _eta_seconds, _fmt_duration, _retry_text, fmt_bytes, fmt_ts
 from gui_sidebar import _site_icon, _status_icon
 from gui_common import _path_for
@@ -17,7 +18,7 @@ _FIELD_COLS = {
     "converting_fmt": (4,), "speed": (3, 7), "category": (5,),
     "completed_ts": (6,), "created_ts": (6,),
     "source_site": (8,), "retry_after": (4,), "retry_count": (4,),
-    "error": (4,),
+    "error": (4,), "error_kind": (4,), "fail_code": (4,),
 }
 
 
@@ -84,8 +85,10 @@ class DownloadModel(QAbstractTableModel):
             if col == 0:
                 return "\n".join(x for x in (j.get("filename"), j.get("source_site"),
                                              j.get("url")) if x)
-            if col == 4 and j.get("error"):
-                return str(j["error"])[:600]
+            if col == 4:
+                why = "\n".join(x for x in (failure_label(j),
+                                            str(j.get("error") or "")[:600]) if x)
+                return why or None
             return None
         if role == Qt.BackgroundRole:
             pw = self.parent_window
@@ -111,6 +114,8 @@ class DownloadModel(QAbstractTableModel):
             retry = _retry_text(j)
             if retry:
                 status = retry
+            else:
+                status = failure_label(j) or status
             if col == 7:
                 eta = _eta_seconds(j)
                 return _fmt_duration(eta) if eta is not None else ""

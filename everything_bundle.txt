@@ -2050,6 +2050,66 @@ def log_memory(tag):
             f.write(line)
     except Exception:
         pass
+"""Text for Tools > App > Copy diagnostics. No Qt; safe to paste in a chat."""
+
+import platform
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+
+from failures import failure_label
+
+# Only these settings are copied: nothing that can hold a secret or a path.
+_SAFE_SETTINGS = (
+    "max_concurrent", "speed_limit_kbps", "min_speed_kbps", "max_retries",
+    "connection_timeout", "queue_running", "auto_mp4", "auto_extract",
+    "clipboard_monitor", "lan_access", "portable", "preferred_engines",
+    "engines_disabled", "ytdlp_player_clients", "ytdlp_auto_update",
+    "proxy_scope",
+)
+
+_URL_RE = re.compile(r"(https?://)(?:[^/\s@\"']*@)?([^/\s?#\"']+)[^\s\"']*", re.I)
+_HEADER_RE = re.compile(r"((?:set-)?cookie|authorization)([\"']?\s*[:=]\s*).+", re.I)
+_SECRET_RE = re.compile(
+    r"((?:api[_-]?token|x-api-token|token|password|sig|signature|key)[\"']?\s*[:=]\s*[\"']?)"
+    r"[A-Za-z0-9_\-\.]{6,}", re.I)
+
+
+def redact(text):
+    """Links keep only the host; cookies, tokens and the user folder go."""
+    out = _URL_RE.sub(r"\1\2/...", str(text))
+    out = _HEADER_RE.sub(r"\1\2***", out)
+    out = _SECRET_RE.sub(r"\1***", out)
+    home = str(Path.home())
+    if len(home) > 3:
+        out = out.replace(home, "~").replace(home.replace("\\", "/"), "~")
+    return out
+
+
+def build_report(version, ytdlp_version, settings, jobs, log_lines):
+    counts = Counter(j.get("status") for j in jobs)
+    lines = [
+        "Video Grabber diagnostics",
+        f"app: {version}",
+        f"yt-dlp: {ytdlp_version or 'unknown'}",
+        f"python: {sys.version.split()[0]}",
+        f"os: {platform.platform()}",
+        "",
+        "--- settings ---",
+    ]
+    lines += [f"{k}: {settings.get(k)}" for k in _SAFE_SETTINGS if k in settings]
+    lines += ["", "--- jobs in the list ---",
+              ", ".join(f"{k}: {v}" for k, v in sorted(counts.items(), key=str)) or "none",
+              "", "--- recent failures ---"]
+    failed = [j for j in jobs if j.get("status") == "error"]
+    failed.sort(key=lambda j: j.get("failed_ts") or 0, reverse=True)
+    for j in failed[:10]:
+        lines.append(f"job {j.get('id')}: {failure_label(j) or 'unclassified'} | "
+                     f"{j.get('url', '')} | {str(j.get('error') or '')[:300]}")
+    lines += ["", "--- log (last 150 lines) ---"]
+    lines += [str(x) for x in list(log_lines)[-150:]]
+    return redact("\n".join(lines)) + "\n"
 """Download engines (generic HTTP + yt-dlp), ffmpeg helpers, recording watcher."""
 from pathlib import Path
 import glob
@@ -2083,6 +2143,7 @@ from jobs import (start_order_key, JOBS, new_job, save_jobs_snapshot, _fire_new_
                   transition, JobEvent, JobPhase, set_phase, resolve_playlist_dir,
                   repair_status)
 from logging_setup import log, LOG_QUEUE
+from slow_guard import guard_for
 import vg_db
 
 
@@ -2433,6 +2494,40 @@ try:
 except Exception as _enh_exc:
     _maybe_enhance_audio = None
     log(f"enhance module not loaded: {_enh_exc}")
+
+
+def file_into_category(job, path):
+    """A download filed under "Other" whose real type is now known moves to
+    that category's folder. Leaves the file where it is if anything is off.
+    Returns the (possibly new) path."""
+    path = Path(path)
+    if job.get("category") != "Other" or job.get("download_playlist"):
+        return path
+    cat = category_for(path.name)
+    if cat == "Other" or not path.is_file():
+        return path
+    old_name = job.get("filename")
+    try:
+        job["filename"] = path.name
+        # Only move files that sit where "Other" put them.
+        if _dest_for(job).parent != path.parent:
+            job["filename"] = old_name
+            return path
+        job["category"] = cat
+        target = _dest_for(job)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            target = _unique_path(target)
+        shutil.move(str(path), str(target))
+    except Exception as e:
+        job["category"] = "Other"
+        job["filename"] = old_name
+        log(f"category: could not move {path.name} to {cat}: {e}")
+        return path
+    job["filename"] = target.name
+    job["dest"] = str(target)
+    log(f"category: {target.name} moved from Other to {cat}")
+    return target
 
 
 def maybe_convert_target(job, dest):
@@ -2977,7 +3072,8 @@ def _open_segment(job, url, idx, h, cancel, sess=None):
             time.sleep(0.25)
 
 
-def _download_segment(job, url, idx, start, end, headers, part_path, cancel=None):
+def _download_segment(job, url, idx, start, end, headers, part_path, cancel=None,
+                      guard=None):
     h = dict(headers)
     h["Range"] = f"bytes={start}-{end}"
     # One session per segment thread (sessions are not shared across
@@ -3051,6 +3147,14 @@ def _download_segment(job, url, idx, start, end, headers, part_path, cancel=None
                                 job["size_done"] += pending
                             pending = 0
                             last_flush = now
+                            if guard is not None:
+                                with _segment_lock:
+                                    slow = guard.too_slow(job["size_done"])
+                                if slow:
+                                    job["error"] = guard.message()
+                                    if cancel is not None:
+                                        cancel.set()
+                                    return
             finally:
                 if pending:
                     with _segment_lock:
@@ -3096,13 +3200,15 @@ def run_generic_segmented(job_id, probe=None):
     job["size_total"] = total
     job["size_done"] = 0
     transition(job, JobEvent.START)
+    guard = guard_for(STATE, effective_speed_limit_kbps())
+    guard.too_slow(0)   # start the window before the first chunk
     for i in range(SEGMENT_COUNT):
         start = i * seg_size
         end = total - 1 if i == SEGMENT_COUNT - 1 else start + seg_size - 1
         part = dest.with_suffix(dest.suffix + f".part{i}")
         parts.append(part)
         t = threading.Thread(target=_download_segment,
-                             args=(job, job["url"], i, start, end, headers, part, cancel),
+                             args=(job, job["url"], i, start, end, headers, part, cancel, guard),
                              daemon=True)
         threads.append(t)
         t.start()
@@ -3239,6 +3345,7 @@ def _finalize_single(job_id, job, part, dest):
         job["error"] = f"size mismatch: {actual}/{job['size_total']}"
     dest = fix_unknown_extension(job, dest)
     dest = maybe_convert_target(job, dest)
+    dest = file_into_category(job, dest)
     if not _try_transition(job, JobEvent.COMPLETE):
         # Paused/stopped while converting: not done, so no completion side effects.
         return
@@ -3441,6 +3548,8 @@ def _run_generic_single(job_id):
             mode = "ab" if existing else "wb"
             last_report = time.time()
             last_bytes = existing
+            guard = guard_for(STATE, effective_speed_limit_kbps())
+            guard.too_slow(existing)   # start the window before the first chunk
             with open(part, mode) as f:
                 for chunk in r.iter_content(chunk_size=65536):
                     if job["stop_evt"].is_set():
@@ -3461,6 +3570,8 @@ def _run_generic_single(job_id):
                         rate = (job["size_done"] - last_bytes) / (now - last_report)
                         job["speed"] = f"{rate/1024:.0f} KB/s"
                         last_report, last_bytes = now, job["size_done"]
+                        if guard.too_slow(job["size_done"]):
+                            raise RuntimeError(guard.message())
             # Short body: this size came from the SAME GET (not a HEAD probe), so
             # fewer bytes than Content-Length is a truncated download. Fail it
             # (the .part stays, so Resume continues) instead of marking it done.
@@ -3510,12 +3621,14 @@ def run_ytdlp(job_id):
     dest = _job_dest(job)
 
     _last_ui = [0.0]
+    guard = guard_for(STATE, effective_speed_limit_kbps())
 
     def progress_cb(d):
         while job["pause_evt"].is_set():
             transition(job, JobEvent.PAUSE)
             if job["stop_evt"].is_set():
                 raise DownloadCancelled()
+            guard.reset()   # paused time does not count as slow
             time.sleep(0.5)
         if job["stop_evt"].is_set():
             raise DownloadCancelled()
@@ -3531,6 +3644,8 @@ def run_ytdlp(job_id):
             job["size_total"] = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             job["size_done"] = d.get("downloaded_bytes", 0)
             job["speed"] = f"{(d.get('speed') or 0)/1024:.0f} KB/s"
+            if guard.too_slow(job["size_done"]):
+                raise RuntimeError(guard.message())
         elif d["status"] == "finished":
             job["speed"] = ""
 
@@ -3615,6 +3730,7 @@ def run_ytdlp(job_id):
         # maybe_convert_target falls back to auto-mp4 when the job has no
         # explicit target, and honors target_format even when auto_mp4 is off.
         real = maybe_convert_target(job, real)
+        real = file_into_category(job, real)
         job["dest"] = str(real)
         job["filename"] = real.name
         job["size_total"] = job["size_done"] = real.stat().st_size
@@ -5779,6 +5895,98 @@ def main(argv=None):
 
 if __name__ == "__main__":
     sys.exit(main())
+"""Plain-language reasons for failed downloads.
+
+Pure helpers (no Qt, no I/O). The raw error text is never written to the
+database (it can carry signed URLs), so jobs.py stores only the short code
+from failure_code() and the GUI turns that back into a label after a restart.
+The patterns mirror the list in extension/popup.js.
+"""
+
+import re
+
+LABELS = {
+    "bot_check": "YouTube bot check",
+    "login": "Needs login/new link",
+    "region": "Blocked in region",
+    "gone": "Link expired/removed",
+    "rate_limit": "Rate limited",
+    "disk_full": "Disk is full",
+    "unsupported": "Site not supported",
+    "damaged": "Damaged download",
+    "server": "Server problem",
+    "network": "Network problem",
+}
+
+# First match wins. Region comes before "gone" because yt-dlp words a geo
+# block as "Video unavailable ... in your country". Status numbers are whole
+# words so a byte count such as 4040 is not read as a 404.
+_PATTERNS = (
+    ("bot_check", r"not a bot|\(bot check\)"),
+    ("region", r"\bgeo\b|geo.?restrict|geo.?block|your country|your region|who has blocked it"),
+    ("login", r"sign in|log ?in|\b401\b|\b403\b|forbidden|private|members.only|confirm your age|age.restricted"),
+    ("gone", r"\b404\b|\b410\b|expired|not found|unavailable|has been removed"),
+    ("rate_limit", r"\b429\b|rate.?limit|too many requests"),
+    ("disk_full", r"no space left|disk (is )?full|errno 28|not enough space"),
+    ("unsupported", r"unsupported url"),
+    ("damaged", r"size mismatch|corrupt|merge failed"),
+    ("server", r"\b5\d\d\b"),
+    ("network", r"timed? ?out|connection|network|resolve|reset|getaddrinfo|broken response|eof occurred|ssl:|too slow"),
+)
+
+# error_kind values (engines.classify_ytdlp_error) that already name a reason.
+_KIND_CODES = ("bot_check", "rate_limit", "network")
+
+_URL_RE = re.compile(r"https?://\S+", re.I)
+
+
+def failure_code(message, kind=None):
+    """Short code for an error message, or '' when nothing matches."""
+    # URLs are dropped first: their ids and query strings match by accident.
+    text = _URL_RE.sub(" ", str(message or "")).lower()
+    # "503 Service Unavailable" is the server, not a removed file.
+    text = text.replace("service unavailable", "service error").replace(
+        "server unavailable", "server error")
+    for code, pattern in _PATTERNS:
+        if re.search(pattern, text):
+            return code
+    return kind if kind in _KIND_CODES else ""
+
+
+def failure_label(job):
+    """Label for a failed job dict, or '' (not failed, or reason unknown).
+
+    A live error message wins over the stored code, which may be all that is
+    left after a restart.
+    """
+    if job.get("status") != "error":
+        return ""
+    if job.get("error"):
+        code = failure_code(job["error"], job.get("error_kind"))
+    else:
+        code = job.get("fail_code") or failure_code("", job.get("error_kind"))
+    return LABELS.get(code, "")
+
+
+# Reasons where visiting the site can fix it.
+_SITE_CODES = ("login", "bot_check", "gone")
+
+
+def source_action(job):
+    """(button text, url) for a failed job the source site can fix, else
+    None. The URL is the page the link came from, or the site's front page:
+    opening the file link itself would just download it in the browser."""
+    label = failure_label(job)
+    codes = [c for c, text in LABELS.items() if text == label]
+    if not codes or codes[0] not in _SITE_CODES:
+        return None
+    page = str(job.get("referer") or "")
+    if not page.lower().startswith(("http://", "https://")):
+        m = re.match(r"(https?://[^/?#]+)", str(job.get("url") or ""), re.I)
+        if not m:
+            return None
+        page = m.group(1) + "/"
+    return ("Open source page" if codes[0] == "gone" else "Sign in on site", page)
 """The Add URL dialog."""
 
 import os
@@ -6193,9 +6401,13 @@ class ApiClient:
     def reload_token(self):
         self.token = load_token()
 
-    def jobs(self):
-        data = self._req("GET", "/jobs") or {}
+    def jobs(self, everything=False):
+        # The route returns the newest 100 rows unless limit=0 is asked for.
+        data = self._req("GET", "/jobs?limit=0" if everything else "/jobs") or {}
         return list(data.values())
+
+    def sites(self):
+        return (self._req("GET", "/sites") or {}).get("sites", [])
 
     def add(self, url, filename=None, category=None, description=None,
             format_id=None, target_format=None, resolution=None, multi=False,
@@ -6391,6 +6603,122 @@ class _ApiFetchWorker(QThread):
         except Exception as e:
             self.error.emit(str(e)[:200])
             self.failed.emit()
+"""Rules (per-site naming, post-download actions) and channel subscriptions."""
+import json, re, shutil, threading, time
+from pathlib import Path
+from urllib.parse import urlparse
+from PySide6.QtCore import QTimer
+import settings
+from gui_common import _path_for
+from jobs import JOBS, save_jobs_snapshot
+from logging_setup import log
+
+def _load(name, default):
+    try:
+        return json.loads((Path(settings.HOME) / name).read_text("utf-8"))
+    except (OSError, ValueError):
+        return default
+
+def _save(name, data):
+    try:
+        (Path(settings.HOME) / name).write_text(json.dumps(data, indent=1), "utf-8")
+    except OSError as e:
+        log(f"{name}: {e}")
+
+def site_of(job):
+    host = urlparse(job.get("page_url") or job.get("referer") or job.get("url") or "").netloc.lower()
+    return host.removeprefix("www.")
+
+def videos_url(url):
+    """A bare YouTube channel link lists its tabs, so point it at the videos."""
+    if re.match(r"https?://(www\.|m\.)?youtube\.com/(@[^/?#]+|(channel|c|user)/[^/?#]+)/?$", url):
+        return url.rstrip("/") + "/videos"
+    return url
+
+class Auto:
+    def __init__(self, win):
+        self.win, self.found, self.busy = win, [], False
+        self.rules = _load("rules_extra.json", {})          # site -> {"name":..., "move":...}
+        self.subs = _load("subscriptions.json", {})         # url -> {"seen": [...], "last": 0}
+        seen = _load("rules_done.json", None)
+        # Files finished before this feature existed are never touched.
+        self.done = set(seen) if seen is not None else {i for i, j in list(JOBS.items()) if j.get("status") == "done"}
+        _save("rules_done.json", sorted(self.done))
+        self.timer = QTimer(win); self.timer.timeout.connect(self.tick); self.timer.start(15000)
+
+    def tick(self):
+        fresh = [(i, j) for i, j in list(JOBS.items()) if j.get("status") == "done" and i not in self.done]
+        for jid, job in fresh:
+            self.done.add(jid)
+            try:
+                self.apply(job)
+            except OSError as e:
+                log(f"rule failed for {jid}: {e}")
+        stale = self.done - set(JOBS) if JOBS else set()
+        self.done -= stale
+        if fresh or stale:
+            _save("rules_done.json", sorted(self.done))
+        for url in list(self.found):
+            try:
+                self.win.api.add(url)
+                self.found.remove(url)
+            except Exception as e:
+                log(f"subscription add failed, will retry: {e}")
+                break
+        due = [u for u, s in self.subs.items() if time.time() - s.get("last", 0) > 6 * 3600]
+        if due and not self.busy:
+            self.busy = True
+            threading.Thread(target=self.check, args=(due,), daemon=True).start()
+
+    def apply(self, job):
+        rule = self.rules.get(site_of(job))
+        src = Path(str(_path_for(job) or ""))
+        if not rule or not src.is_file():
+            return
+        stem = (rule.get("name") or "{name}").replace("{name}", src.stem).replace("{site}", site_of(job)) \
+            .replace("{date}", time.strftime("%Y-%m-%d"))
+        stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem).strip(". ")[:180] or src.stem
+        folder = Path(rule["move"]) if rule.get("move") else src.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        dest, n = folder / (stem + src.suffix), 1
+        while dest.exists() and dest != src:
+            dest, n = folder / f"{stem} ({n}){src.suffix}", n + 1
+        if dest != src:
+            shutil.move(str(src), str(dest))
+            job["dest"], job["filename"] = str(dest), dest.name
+            save_jobs_snapshot()
+
+    def check(self, urls):
+        try:
+            import yt_dlp
+            for url in urls:
+                try:
+                    with yt_dlp.YoutubeDL({"extract_flat": True, "playlistend": 5, "quiet": True}) as y:
+                        entries = y.extract_info(videos_url(url), download=False).get("entries") or []
+                    links = [e.get("url") or e.get("webpage_url") for e in entries if e]
+                    links = [x for x in links if x]
+                    sub = self.subs.get(url)
+                    if sub is None:
+                        continue
+                    if sub.get("ready") or sub["seen"]:   # the first good check only remembers
+                        self.found += [x for x in links if x not in sub["seen"]]
+                    sub["seen"] = (links + [x for x in sub["seen"] if x not in links])[:200]
+                    sub["last"], sub["ready"] = time.time(), True
+                except Exception as e:
+                    log(f"subscription check failed for {url}: {e}")
+                    if url in self.subs:
+                        self.subs[url]["last"] = time.time() - 5 * 3600   # retry in an hour
+            _save("subscriptions.json", self.subs)
+        finally:
+            self.busy = False
+
+    def edit_rule(self):
+        import gui_manage
+        gui_manage.show_rules(self.win, self, _save)
+
+    def edit_subs(self):
+        import gui_manage
+        gui_manage.show_subs(self.win, self, _save)
 """Settings access, formatting helpers and constants shared by every GUI module (no widget imports)."""
 
 import ctypes
@@ -6822,6 +7150,7 @@ class DetailPane(QFrame):
     open_clicked = Signal()
     folder_clicked = Signal()
     copy_clicked = Signal()
+    source_clicked = Signal(str)      # v14: page to open for a failed job
     tabs_toggled = Signal(bool)
 
     def __init__(self, parent=None, tabs_open=False):
@@ -6886,7 +7215,12 @@ class DetailPane(QFrame):
         self.b_stop.clicked.connect(self.stop_clicked)
         self.b_open.clicked.connect(self.open_clicked)
         self.b_folder.clicked.connect(self.folder_clicked)
-        for b in (self.b_pause, self.b_resume, self.b_stop, self.b_open, self.b_folder):
+        self._source_url = ""
+        self.b_source = QPushButton("Open source page")
+        self.b_source.clicked.connect(lambda: self.source_clicked.emit(self._source_url))
+        self.b_source.setVisible(False)
+        for b in (self.b_pause, self.b_resume, self.b_stop, self.b_open, self.b_folder,
+                  self.b_source):
             btns.addWidget(b)
         btns.addStretch(1)
         self.toggle = QToolButton()
@@ -6964,6 +7298,12 @@ class DetailPane(QFrame):
         self.b_pause.setVisible(bool(pausable))
         self.b_resume.setVisible(bool(resumable) and not pausable)
         self.b_stop.setVisible(bool(info.get("can_stop")))
+        self.b_resume.setText("Retry" if info.get("retry") else "Resume")
+        action = info.get("source_action")
+        self._source_url = action[1] if action else ""
+        if action:
+            self.b_source.setText(action[0])
+        self.b_source.setVisible(bool(action))
         self.b_open.setVisible(bool(info.get("done")))
         self.thumb.set_content(info.get("thumb_label", ""), bool(info.get("is_video")),
                                bool(info.get("done")))
@@ -7849,9 +8189,10 @@ import time
 from collections import deque
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QIcon
+from PySide6.QtCore import QByteArray, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon
 from PySide6.QtWidgets import (
+    QComboBox,
     QAbstractItemView, QApplication, QDialog, QFrame, QGraphicsDropShadowEffect, QHBoxLayout,
     QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton,
     QSizePolicy, QSplitter, QStatusBar, QSystemTrayIcon, QTableWidget, QVBoxLayout, QWidget,
@@ -7878,6 +8219,11 @@ from gui_table import (
     DownloadTable, ProgressDelegate,
 )
 from gui_models import DownloadModel
+from gui_selection import ACTIONS, SelectionPane
+from failures import source_action
+from link_watch import downloadable_link
+from list_filters import DATE_CHOICES, filter_rows
+from diagnostics import build_report
 from gui_add_dialog import AddDownloadDialog
 from gui_playlist_picker import PlaylistPickerDialog
 from gui_settings_dialog import _COMPONENT_WORKERS, BandwidthProfilesDialog, SettingsDialog
@@ -8132,6 +8478,32 @@ def _win_select_in_explorer(path):
         subprocess.Popen(f'explorer /select,"{path}"')
     finally:
         ole32.CoUninitialize()
+
+
+class _SiteBox(QComboBox):
+    """Site filter. The list is re-read each time it is opened."""
+
+    def __init__(self, fetch_sites):
+        super().__init__()
+        self._fetch_sites = fetch_sites
+        self.addItem("All sites", "")
+        self.setMinimumWidth(130)
+
+    def showPopup(self):
+        try:
+            sites = self._fetch_sites()
+        except Exception:
+            sites = None          # keep the old list when the backend is busy
+        if sites is not None:
+            chosen = self.currentData()
+            self.blockSignals(True)
+            self.clear()
+            self.addItem("All sites", "")
+            for s in sorted(set(sites) | ({chosen} if chosen else set())):
+                self.addItem(s, s)
+            self.setCurrentIndex(max(0, self.findData(chosen)))
+            self.blockSignals(False)
+        super().showPopup()
 
 
 class MainWindow(QMainWindow):
@@ -8591,6 +8963,15 @@ class MainWindow(QMainWindow):
         self._search_timer.setInterval(120)
         self._search_timer.timeout.connect(lambda: self.apply_filter(self.search.text()))
         self.search.textChanged.connect(lambda _t: self._search_timer.start())
+        # Search looks at the whole history, so fetch it as soon as typing starts.
+        self.search.textChanged.connect(lambda _t: self.refresh())
+        self.site_box = _SiteBox(lambda: self.api.sites())
+        self.date_box = QComboBox()
+        for label, days in DATE_CHOICES:
+            self.date_box.addItem(label, days)
+        for box in (self.site_box, self.date_box):
+            box.currentIndexChanged.connect(self._on_list_filter)
+            tl.addWidget(box)
         tl.addWidget(self.search)
         root_layout.addWidget(toolbar)
         body = QWidget()
@@ -8678,6 +9059,12 @@ class MainWindow(QMainWindow):
         self.detail_pane.open_clicked.connect(lambda: self._open_selected(folder=False))
         self.detail_pane.folder_clicked.connect(lambda: self._open_selected(folder="select"))
         self.detail_pane.copy_clicked.connect(self._copy_selected_url)
+        self.detail_pane.source_clicked.connect(self._open_source_page)
+        self.selection_pane = SelectionPane()
+        self.selection_pane.setVisible(False)
+        self.selection_pane.action_clicked.connect(self._batch_action)
+        self.selection_pane.copy_clicked.connect(self._copy_selected_links)
+        self.selection_pane.remove_clicked.connect(self.remove_selected)
         self.detail_pane.tabs_toggled.connect(lambda on: _write_gui_state({"detail_tabs_open": bool(on)}))
         self._thumbs = ThumbLoader(gui_common.HOME / "thumbs", self)
         self._thumbs.ready.connect(self._on_thumb_ready, Qt.QueuedConnection)
@@ -8690,6 +9077,7 @@ class MainWindow(QMainWindow):
         _bl.setSpacing(8)
         _bl.addWidget(self.details)
         _bl.addWidget(self.detail_pane, 1)
+        _bl.addWidget(self.selection_pane, 1)
         self.split.addWidget(self._bottom)
         self.split.setStretchFactor(0, 1)
         self.split.setStretchFactor(1, 0)
@@ -8704,6 +9092,8 @@ class MainWindow(QMainWindow):
         self.table.selectionModel().selectionChanged.connect(
             lambda *_: None if self.table.live_selecting else self._update_details())
         self.table.boxFinished.connect(self._update_details)
+        self._clip_last = ""
+        QApplication.clipboard().dataChanged.connect(self._on_clipboard_changed)
         from PySide6.QtGui import QShortcut, QKeySequence
         for seq, act in (("Alt+Up", "up"), ("Alt+Down", "down")):
             sc = QShortcut(QKeySequence(seq), self.table)
@@ -8747,6 +9137,9 @@ class MainWindow(QMainWindow):
         self.version_label = QLabel(f"v{DISPLAY_VERSION} · PySide6 · Flask API")
         status.addPermanentWidget(self.version_label)
         self.setStatusBar(status)
+        import gui_extras, gui_v15
+        gui_extras.install(self)
+        gui_v15.install(self)
         self._apply_blanc()
         menu = self.menuBar()
         menu.setNativeMenuBar(False)
@@ -8780,6 +9173,7 @@ class MainWindow(QMainWindow):
         tm = t.addMenu("App")
         a = QAction("Toggle handheld shell", self); a.setShortcut("Ctrl+Shift+S"); a.triggered.connect(self.toggle_shell); tm.addAction(a)
         a = QAction("What's New\u2026", self); a.triggered.connect(self.show_whats_new); tm.addAction(a)
+        a = QAction("Copy diagnostics", self); a.triggered.connect(self.copy_diagnostics); tm.addAction(a)
         a = QAction("About Video Grabber…", self); a.triggered.connect(self.show_about); tm.addAction(a)
         a = QAction("Restart in Recovery Mode…", self); a.triggered.connect(self._restart_in_recovery); tm.addAction(a)
 
@@ -9046,7 +9440,8 @@ class MainWindow(QMainWindow):
         detail pane is showing; restore the saved divider position when it
         first appears."""
         show = (self.details.isVisibleTo(self._bottom)
-                or self.detail_pane.isVisibleTo(self._bottom))
+                or self.detail_pane.isVisibleTo(self._bottom)
+                or self.selection_pane.isVisibleTo(self._bottom))
         self._bottom.setVisible(show)
         if show and not self._bottom_shown:
             self._bottom_shown = True
@@ -9092,6 +9487,8 @@ class MainWindow(QMainWindow):
             rows = self._selected_rows()
         except Exception:
             rows = []
+        if len(rows) < 2:
+            self.selection_pane.setVisible(False)
         if not rows:
             self.details.setVisible(False)
             self.detail_pane.setVisible(False)
@@ -9099,7 +9496,9 @@ class MainWindow(QMainWindow):
         if len(rows) > 1:
             self.detail_pane.setVisible(False)
             self.details.setText(f"{len(rows)} downloads selected")
-            self.details.setVisible(True)
+            self.details.setVisible(False)
+            self.selection_pane.set_rows(rows)
+            self.selection_pane.setVisible(True)
             return
         j = rows[0]
         self.details.setVisible(False)
@@ -9118,6 +9517,55 @@ class MainWindow(QMainWindow):
     def _push_job_log(self, job_id):
         pat = re.compile(rf"\bjob\s+{re.escape(str(job_id))}\b", re.I)
         self.detail_pane.set_log_lines([ln for ln in self._log_lines if pat.search(ln)][-100:])
+
+    def _batch_action(self, action):
+        """Resume / Pause / Stop on the selected rows it applies to."""
+        failed = []
+        for j in self._selected_rows():
+            if j.get("status") in ACTIONS[action]:
+                try:
+                    getattr(self.api, action)(j["id"])
+                except Exception as e:
+                    failed.append(f"{j.get('filename')}: {e}")
+        if failed:
+            QMessageBox.warning(self, "Error", "\n".join(failed[:8]))
+        self.refresh()
+
+    def _copy_selected_links(self):
+        urls = [str(j.get("url")) for j in self._selected_rows() if j.get("url")]
+        if urls:
+            # Qt marks the clipboard as ours, so the link monitor ignores it.
+            QApplication.clipboard().setText("\n".join(urls))
+
+    def _open_source_page(self, url):
+        if str(url).lower().startswith(("http://", "https://")):
+            QDesktopServices.openUrl(QUrl(url))
+
+    def _on_clipboard_changed(self):
+        """Monitor clipboard setting: offer the Add dialog for a copied link."""
+        board = QApplication.clipboard()
+        if board.ownsClipboard() or not gui_common.load_settings().get("clipboard_monitor"):
+            return
+        url = downloadable_link(board.text())
+        if not url:
+            self._clip_last = ""
+            return
+        # Windows can signal one copy twice; never stack dialogs.
+        if url == self._clip_last or QApplication.activeModalWidget() is not None:
+            return
+        self._clip_last = url
+        self._on_show_dialog({"url": url})
+
+    def copy_diagnostics(self):
+        try:
+            import ytdlp_update
+            ytv = ytdlp_update.active_version()
+        except Exception:
+            ytv = ""
+        text = build_report(DISPLAY_VERSION, ytv, gui_common.load_settings(),
+                            self.all_items, self._log_lines)
+        QApplication.clipboard().setText(text)
+        self.statusBar().showMessage("Diagnostics copied to the clipboard", 6000)
 
     def _on_thumb_ready(self, job_id, path, duration):
         self.detail_pane.set_thumb(job_id, path, duration)
@@ -9391,8 +9839,13 @@ class MainWindow(QMainWindow):
         if self._refresh_worker is not None:
             return
 
+        # Read the widgets here, on the GUI thread. A search or a Site/Date
+        # filter needs every row, not just the newest page.
+        everything = bool(self.search.text().strip() or self.site_box.currentData()
+                          or self.date_box.currentData() is not None)
+
         def fetch():
-            return self.api.jobs(), load_settings()
+            return self.api.jobs(everything=everything), load_settings()
 
         self._refresh_worker = _ApiFetchWorker(fetch, self)
         self._refresh_worker.result.connect(self._on_refreshed, Qt.QueuedConnection)
@@ -9702,8 +10155,8 @@ class MainWindow(QMainWindow):
             self.setCentralWidget(self._root)
         self._root.show()
         self._apply_toolbar_text()
-        import gui_extras
-        gui_extras.install(self)
+        import gui_stickers
+        gui_stickers.attach(self.shell)
 
     def _shell_dpad(self, d):
         if d in ("up", "down"):
@@ -9780,7 +10233,9 @@ class MainWindow(QMainWindow):
         text = (text or "").lower().strip()
         src = self.all_items
         f = self.current_filter
-        if f in ("All", "Unfinished") and not text:
+        site = self.site_box.currentData() or ""
+        days = self.date_box.currentData()
+        if f in ("All", "Unfinished") and not text and not site and days is None:
             try:
                 hrs = float(self._gui_settings.get("hide_old_errors_hours", 24) or 0)
             except (TypeError, ValueError):
@@ -9813,6 +10268,7 @@ class MainWindow(QMainWindow):
                 ]).lower()
                 return text in hay
             src = [x for x in src if matches(x)]
+        src = filter_rows(src, site, days)
         # Sort runs after filter+search so it only reorders visible rows.
         if self._sort_column is not None:
             def sort_key(x):
@@ -9850,6 +10306,10 @@ class MainWindow(QMainWindow):
         self.table.restore_selection(_ids, _cur)   # a rebuild clears the selection and the Shift anchor
         self._update_empty_state()
         self._update_details()                     # detail pane matches what is still selected
+
+    def _on_list_filter(self, *_):
+        self.apply_filter(self.search.text())   # at once, with the rows in hand
+        self.refresh()                          # then with the full history
 
     def select_category(self, name):
         self.current_filter = name
@@ -10018,6 +10478,10 @@ class MainWindow(QMainWindow):
         a_toolkit = m.addAction("Media Toolkit\u2026")
         a_copy_file = m.addAction("Copy file")
         a_copy_url = m.addAction("Copy URL")
+        src = source_action(j)
+        a_source = m.addAction(src[0]) if src else None
+        if j["status"] == "error":
+            a_resume.setText("Retry")
         a_props = m.addAction("Properties")
         m.addSeparator()
         a_select_all = m.addAction("Select all   (Ctrl+A)")
@@ -10064,6 +10528,8 @@ class MainWindow(QMainWindow):
                 self.api.convert(self._current_ctx, conv_actions[chosen])
             except Exception as e:
                 QMessageBox.warning(self, "Convert", str(e))
+        elif src and chosen == a_source:
+            self._open_source_page(src[1])
         elif chosen == a_remove:
             self._ctx_remove()
         elif chosen == a_delete_file:
@@ -10169,8 +10635,7 @@ class MainWindow(QMainWindow):
         j = next((x for x in self.model.items if x["id"] == jid), {})
         if QMessageBox.warning(
                 self, "Delete job & file",
-                f"Delete this job AND its file from disk?\n\n{j.get('filename', '')}\n\n"
-                "This cannot be undone.",
+                f"Delete this job and move its file to the Recycle Bin?\n\n{j.get('filename', '')}",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         try:
@@ -10336,12 +10801,103 @@ def launch_gui(new_job_hook=None, home_dir=None, show_dialog_hook=None):
     if show_dialog_hook is not None:
         show_dialog_hook(_window.show_dialog_hook())
     return _app.exec()
+"""List-based windows for site rules and subscriptions."""
+import time
+from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QListWidget, QLineEdit,
+                               QLabel, QPushButton, QFileDialog, QMessageBox)
+
+def _window(win, title, hint):
+    d = QDialog(win); d.setWindowTitle(title); d.resize(560, 420)
+    box = QVBoxLayout(d)
+    label = QLabel(hint); label.setWordWrap(True); box.addWidget(label)
+    items = QListWidget(); box.addWidget(items)
+    return d, box, items
+
+def _buttons(box, *pairs):
+    row = QHBoxLayout(); box.addLayout(row)
+    for text, fn in pairs:
+        b = QPushButton(text); b.setAutoDefault(False)
+        b.clicked.connect(lambda _=False, fn=fn: fn()); row.addWidget(b)
+
+def show_rules(win, auto, save):
+    d, box, items = _window(win, "Site rules", "Applied to downloads that finish from now on. Pick a rule to edit it.")
+    form = QFormLayout(); box.addLayout(form)
+    site, name, move = QLineEdit(), QLineEdit(), QLineEdit()
+    site.setPlaceholderText("youtube.com"); name.setPlaceholderText("{site} {date} {name}   (blank keeps the name)")
+    move.setPlaceholderText("Folder (blank leaves the file where it is)")
+    form.addRow("Site", site); form.addRow("File name", name); form.addRow("Move to", move)
+
+    def refresh():
+        items.clear()
+        items.addItems(sorted(auto.rules))
+
+    def pick(text):
+        rule = auto.rules.get(text)
+        if rule:
+            site.setText(text); name.setText(rule.get("name", "")); move.setText(rule.get("move", ""))
+
+    def browse():
+        folder = QFileDialog.getExistingDirectory(d, "Move finished files to")
+        if folder:
+            move.setText(folder)
+
+    def add():
+        key = site.text().strip().lower().replace("https://", "").replace("http://", "").split("/")[0].removeprefix("www.")
+        if not key or not (name.text().strip() or move.text().strip()):
+            return QMessageBox.information(d, "Site rules", "Enter a site, plus a file name or a folder.")
+        auto.rules[key] = {"name": name.text().strip(), "move": move.text().strip()}
+        save("rules_extra.json", auto.rules); refresh()
+
+    def remove():
+        item = items.currentItem()
+        if item:
+            auto.rules.pop(item.text(), None); save("rules_extra.json", auto.rules); refresh()
+
+    items.currentTextChanged.connect(pick)
+    _buttons(box, ("Choose folder…", browse), ("Save rule", add), ("Remove", remove), ("Close", d.accept))
+    refresh(); d.exec()
+
+def show_subs(win, auto, save):
+    d, box, items = _window(win, "Subscriptions", "New videos download while the app is open. Checked every 6 hours. "
+                            "Videos already on the channel when you add it are not downloaded.")
+    url = QLineEdit(); url.setPlaceholderText("Channel or playlist URL"); box.addWidget(url)
+
+    def refresh():
+        items.clear()
+        for link, sub in sorted(auto.subs.items()):
+            when = time.strftime("%b %d %H:%M", time.localtime(sub["last"])) if sub.get("seen") else "not checked yet"
+            items.addItem(f"{link}\n    last checked: {when}")
+
+    def add():
+        link = url.text().strip()
+        if not link.lower().startswith(("http://", "https://")):
+            return QMessageBox.information(d, "Subscriptions", "Enter a full link starting with https://")
+        auto.subs.setdefault(link, {"seen": [], "last": 0})
+        save("subscriptions.json", auto.subs); url.clear(); refresh(); auto.tick()
+
+    def remove():
+        item = items.currentItem()
+        if item:
+            auto.subs.pop(item.text().split("\n")[0], None); save("subscriptions.json", auto.subs); refresh()
+
+    def now():
+        for sub in auto.subs.values():
+            if sub.get("seen"):
+                sub["last"] = 1          # due, but not a first check
+            else:
+                sub["last"] = 0
+        auto.tick()
+
+    url.returnPressed.connect(add)
+    _buttons(box, ("Add", add), ("Remove", remove), ("Check now", now), ("Refresh", refresh), ("Close", d.accept))
+    refresh(); d.exec()
 """Table model for the download list."""
 
 from PySide6.QtCore import QAbstractTableModel, QMimeData, QModelIndex, Qt, QUrl
 from PySide6.QtGui import QColor
 
 import gui_palette
+from failures import failure_label
 from gui_common import _eta_seconds, _fmt_duration, _retry_text, fmt_bytes, fmt_ts
 from gui_sidebar import _site_icon, _status_icon
 from gui_common import _path_for
@@ -10355,7 +10911,7 @@ _FIELD_COLS = {
     "converting_fmt": (4,), "speed": (3, 7), "category": (5,),
     "completed_ts": (6,), "created_ts": (6,),
     "source_site": (8,), "retry_after": (4,), "retry_count": (4,),
-    "error": (4,),
+    "error": (4,), "error_kind": (4,), "fail_code": (4,),
 }
 
 
@@ -10422,8 +10978,10 @@ class DownloadModel(QAbstractTableModel):
             if col == 0:
                 return "\n".join(x for x in (j.get("filename"), j.get("source_site"),
                                              j.get("url")) if x)
-            if col == 4 and j.get("error"):
-                return str(j["error"])[:600]
+            if col == 4:
+                why = "\n".join(x for x in (failure_label(j),
+                                            str(j.get("error") or "")[:600]) if x)
+                return why or None
             return None
         if role == Qt.BackgroundRole:
             pw = self.parent_window
@@ -10449,6 +11007,8 @@ class DownloadModel(QAbstractTableModel):
             retry = _retry_text(j)
             if retry:
                 status = retry
+            else:
+                status = failure_label(j) or status
             if col == 7:
                 eta = _eta_seconds(j)
                 return _fmt_duration(eta) if eta is not None else ""
@@ -11099,6 +11659,91 @@ def __getattr__(name):
         if name in vars(sys.modules[mod]):
             return vars(sys.modules[mod])[name]
     raise AttributeError(f"module 'gui_qt' has no attribute {name!r}")
+"""Panel under the table when several rows are selected (v14)."""
+
+from collections import Counter
+
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+
+from failures import failure_label
+from gui_common import fmt_bytes
+
+_ORDER = ("downloading", "queued", "paused", "stopped", "error", "done", "skipped")
+# Which statuses each batch action applies to.
+ACTIONS = {
+    "resume": ("paused", "stopped", "error"),
+    "pause": ("downloading",),
+    "stop": ("downloading", "paused", "queued"),
+}
+
+
+def selection_summary(rows):
+    """Plain dict for the panel (no widgets, so it can be tested)."""
+    counts = Counter(str(j.get("status")) for j in rows)
+    total = sum(j.get("size_total") or 0 for j in rows)
+    done = sum(j.get("size_done") or 0 for j in rows)
+    unknown = sum(1 for j in rows if not j.get("size_total"))
+    reasons = Counter(x for x in (failure_label(j) for j in rows) if x)
+    keys = [k for k in _ORDER if k in counts] + sorted(set(counts) - set(_ORDER))
+    return {
+        "title": f"{len(rows)} downloads selected",
+        "size": (f"Total size: {fmt_bytes(total) if total else 'unknown'}"
+                 f"  |  Downloaded: {fmt_bytes(done) if done else '0 B'}"
+                 + (f"  |  {unknown} with unknown size" if unknown and total else "")),
+        "status": ",  ".join(f"{counts[k]} {k}" for k in keys),
+        "reasons": ",  ".join(f"{n} x {r}" for r, n in reasons.most_common()),
+        "counts": {a: sum(counts[s] for s in st) for a, st in ACTIONS.items()},
+    }
+
+
+class SelectionPane(QFrame):
+    action_clicked = Signal(str)     # "resume" | "pause" | "stop"
+    copy_clicked = Signal()
+    remove_clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("DetailPane")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 10)
+        root.setSpacing(6)
+        self.title = QLabel("")
+        self.title.setObjectName("DetailTitle")
+        root.addWidget(self.title)
+        self.lines = []
+        for _ in range(3):
+            lab = QLabel("")
+            lab.setObjectName("DetailSub")
+            lab.setWordWrap(True)
+            root.addWidget(lab)
+            self.lines.append(lab)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.buttons = {}
+        for key, text in (("resume", "Resume / Retry"), ("pause", "Pause"), ("stop", "Stop")):
+            b = QPushButton(text)
+            b.clicked.connect(lambda _=False, k=key: self.action_clicked.emit(k))
+            row.addWidget(b)
+            self.buttons[key] = (b, text)
+        for text, sig in (("Copy links", self.copy_clicked), ("Remove", self.remove_clicked)):
+            b = QPushButton(text)
+            b.clicked.connect(sig)
+            row.addWidget(b)
+        row.addStretch(1)
+        root.addLayout(row)
+        root.addStretch(1)
+
+    def set_rows(self, rows):
+        info = selection_summary(rows)
+        self.title.setText(info["title"])
+        for lab, key in zip(self.lines, ("size", "status", "reasons")):
+            lab.setText(info[key])
+            lab.setVisible(bool(info[key]))
+        for key, (b, text) in self.buttons.items():
+            n = info["counts"][key]
+            b.setText(f"{text} ({n})" if n else text)
+            b.setEnabled(bool(n))
 """Settings dialog, its nav, and the bandwidth profiles dialog."""
 
 import re
@@ -11377,15 +12022,6 @@ class SettingsDialog(QDialog):
         self.auto_mp4 = QCheckBox("Auto-convert downloaded videos to MP4")
         self.auto_mp4.setChecked(bool(s.get("auto_mp4", True)))
         dl.addRow(self.auto_mp4)
-        self.prefer_source_quality = QCheckBox(
-            "Prefer source quality (keep original container/codecs)")
-        self.prefer_source_quality.setChecked(
-            bool(s.get("prefer_source_quality", True)))
-        dl.addRow(self.prefer_source_quality)
-        self.subtitle_languages = QLineEdit(
-            ", ".join(s.get("subtitle_languages", ["en"])))
-        self.subtitle_languages.setPlaceholderText("en, es, ...")
-        dl.addRow("Subtitle languages", self.subtitle_languages)
         self.min_free_space_mb = QSpinBox()
         self.min_free_space_mb.setRange(0, 1_000_000)
         self.min_free_space_mb.setSingleStep(100)
@@ -12221,11 +12857,6 @@ class SettingsDialog(QDialog):
             put("theme_detail_mode", tv.get("theme_detail_mode", "simple"))
             put("animations_enabled",
                                   self.animations_enabled.isChecked())
-            put("prefer_source_quality",
-                                  self.prefer_source_quality.isChecked())
-            langs = [x.strip() for x in
-                     self.subtitle_languages.text().split(",") if x.strip()]
-            put("subtitle_languages", langs or ["en"])
             rules, engines = [], {}
             for row in range(self.rules_table.rowCount()):
                 dom = self.rules_table.item(row, 0)
@@ -13351,6 +13982,8 @@ class StickerLayer(QWidget):
             self.items = json.loads((_dir() / "layout.json").read_text("utf-8"))
         except (OSError, ValueError):
             pass
+        self.items = [i for i in (self.items if isinstance(self.items, list) else []) if isinstance(i, dict)
+                      and isinstance(i.get("file"), str) and all(isinstance(i.get(k), (int, float)) for k in ("x", "y", "size"))]
         shell.installEventFilter(self)
         self.sync()
 
@@ -13854,6 +14487,7 @@ from PySide6.QtWidgets import (
 from gui_detail import VIDEO_EXT
 
 import gui_palette
+from failures import failure_label, source_action
 from gui_common import _eta_seconds, _fmt_duration, _path_for, _retry_text, fmt_bytes, fmt_ts
 
 
@@ -14592,6 +15226,10 @@ def _detail_info(j):
     if retry:
         note.append(f"Auto-retry: {retry}")
         note_color = gui_palette.WARN
+    why = failure_label(j)
+    if why:
+        note.append(why)
+        note_color = gui_palette.DANGER
     if j.get("error"):
         note.append(str(j["error"])[:300])
         note_color = gui_palette.DANGER
@@ -14633,6 +15271,8 @@ def _detail_info(j):
         "can_resume": status in ("paused", "stopped", "error"),
         "can_stop": status in ("downloading", "paused", "queued"),
         "done": status == "done",
+        "source_action": source_action(j),
+        "retry": status == "error",
         "path": str(path) if path else "",
         "path_exists": bool(status == "done" and path and path.exists()),
         "is_video": ext in VIDEO_EXT, "thumb_label": ext.lstrip(".").upper() or "FILE",
@@ -18085,6 +18725,601 @@ class ToolkitDialog(QDialog):
                 t.setParent(None)
                 _ORPHAN_PROBES.append(t)
                 t.finished.connect(lambda th=t: _ORPHAN_PROBES.remove(th) if th in _ORPHAN_PROBES else None)
+"""Grid view (Ctrl+G) and off-peak holding, added as status bar buttons."""
+import json, subprocess, threading, time
+from pathlib import Path
+from PySide6.QtCore import Qt, QSize, QTimer
+from PySide6.QtGui import QIcon, QKeySequence, QShortcut
+from PySide6.QtWidgets import (QDialog, QVBoxLayout, QListWidget, QListWidgetItem, QToolButton,
+                               QMenu, QInputDialog, QStyle)
+import settings
+from gui_common import _path_for
+from logging_setup import log
+
+_VIDEO = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".flv"}
+_IMAGE = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+
+def _thumb(job):
+    src = Path(str(_path_for(job) or ""))
+    if not src.is_file():
+        return None
+    if src.suffix.lower() in _IMAGE:
+        return src
+    if src.suffix.lower() not in _VIDEO:
+        return None
+    out = Path(settings.HOME) / "thumbs" / f"grid_{job['id']}.jpg"
+    if not out.exists():
+        from engines import find_ffmpeg_dir
+        out.parent.mkdir(parents=True, exist_ok=True)
+        folder = find_ffmpeg_dir()
+        exe = str(Path(folder) / "ffmpeg") if folder else "ffmpeg"
+        for seek in ("1", "0"):
+            try:
+                subprocess.run([exe, "-y", "-ss", seek, "-i", str(src), "-frames:v", "1", "-vf", "scale=240:-2",
+                                str(out)], capture_output=True, timeout=8,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+            if out.exists():
+                break
+    return out if out.exists() else None
+
+def show_grid(win):
+    d = QDialog(win); d.setWindowTitle("Grid view"); d.resize(820, 560)
+    lst = QListWidget(); lst.setViewMode(QListWidget.IconMode); lst.setResizeMode(QListWidget.Adjust)
+    lst.setMovement(QListWidget.Static); lst.setIconSize(QSize(160, 100)); lst.setGridSize(QSize(180, 140))
+    QVBoxLayout(d).addWidget(lst)
+    todo = []
+    for job in [j for j in win.model.items if j.get("status") == "done"]:
+        it = QListWidgetItem(d.style().standardIcon(QStyle.SP_FileIcon), str(job.get("filename", "")))
+        it.setData(Qt.UserRole, job["id"]); it.setToolTip(it.text()); lst.addItem(it)
+        todo.append((it, job))
+    if not todo:
+        lst.addItem("No finished downloads in the current list yet.")
+    lst.itemDoubleClicked.connect(lambda it: it.data(Qt.UserRole) and win._open_selected(folder=False, job_id=it.data(Qt.UserRole)))
+    ready, stop = [], threading.Event()
+    def make():     # ffmpeg can take seconds, so never on the UI thread
+        for it, job in todo:
+            if stop.is_set():
+                return
+            try:
+                p = _thumb(job)
+            except Exception as e:
+                log(f"grid thumbnail: {e}")
+                continue
+            if p:
+                ready.append((it, str(p)))
+    worker = threading.Thread(target=make, daemon=True)
+    worker.start()
+    def show():
+        while ready:
+            it, p = ready.pop(0)
+            it.setIcon(QIcon(p))
+        if not worker.is_alive() and not ready:
+            t.stop()
+    t = QTimer(d); t.timeout.connect(show); t.start(100)
+    d.exec()
+    stop.set(); t.stop()
+
+class OffPeak:
+    """Pause chosen jobs now and resume them once the off-peak window opens."""
+    def __init__(self, win):
+        self.win, self.file = win, Path(settings.HOME) / "offpeak.json"
+        self.data = {"start": 1, "end": 7, "held": []}
+        try:
+            self.data.update(json.loads(self.file.read_text("utf-8")))
+        except (OSError, ValueError):
+            pass
+        self.timer = QTimer(win); self.timer.timeout.connect(self.tick); self.timer.start(30000)
+
+    def save(self):
+        if getattr(self, "button", None):
+            n = len(self.data["held"])
+            self.button.setText(f"☾ Off-peak ({n})" if n else "☾ Off-peak")
+        try:
+            self.file.write_text(json.dumps(self.data), "utf-8")
+        except OSError as e:
+            log(f"off-peak: {e}")
+
+    def is_open(self):
+        h, a, b = time.localtime().tm_hour, self.data["start"], self.data["end"]
+        return a <= h < b if a < b else (h >= a or h < b)
+
+    def hold(self, jobs):
+        for j in jobs:
+            if j.get("status") in ("queued", "downloading") and j["id"] not in self.data["held"]:
+                try:
+                    self.win.api.pause(j["id"]); self.data["held"].append(j["id"])
+                except Exception as e:
+                    log(f"off-peak: could not hold {j['id']}: {e}")
+        self.save()
+
+    def prune(self):
+        """Forget held jobs that are gone or no longer paused."""
+        from jobs import JOBS
+        if not JOBS:
+            return
+        keep = [i for i in self.data["held"] if i in JOBS and JOBS[i].get("status") in ("paused", "queued", "downloading")]
+        if keep != self.data["held"]:
+            self.data["held"] = keep
+            self.save()
+
+    def release(self):
+        self.prune()
+        for jid in list(self.data["held"]):
+            try:
+                self.win.api.resume(jid); self.data["held"].remove(jid)
+            except Exception as e:
+                log(f"off-peak: could not resume {jid}: {e}")
+        self.save()
+
+    def tick(self):
+        if self.data["held"] and self.is_open():
+            self.release()
+
+    def menu(self, button):
+        m = QMenu(self.win)
+        sel = [self.win.model.items[i.row()] for i in self.win.table.selectionModel().selectedRows()]
+        a = m.addAction(f"Hold selected until {self.data['start']:02d}:00")
+        b = m.addAction("Hold everything queued or downloading")
+        c = m.addAction(f"Resume {len(self.data['held'])} held now")
+        s = m.addAction("Set start hour…")
+        e = m.addAction("Set end hour…")
+        got = m.exec(button.mapToGlobal(button.rect().topLeft()))
+        if got is a: self.hold(sel)
+        elif got is b:
+            from jobs import JOBS
+            self.hold([dict(j, id=i) for i, j in list(JOBS.items())] or self.win.model.items)
+        elif got is c: self.release()
+        if got in (a, b) and self.is_open():
+            self.win.statusBar().showMessage("Off-peak hours are on now, so held downloads resume shortly.", 8000)
+        elif got in (s, e):
+            key = "start" if got is s else "end"
+            v, ok = QInputDialog.getInt(self.win, "Off-peak", f"{key.title()} hour (0-23)", self.data[key], 0, 23)
+            if ok:
+                self.data[key] = v; self.save()
+
+TIPS = {"▦ Grid": "Finished downloads as thumbnails (Ctrl+G)", "☾ Off-peak": "Hold downloads until your quiet hours",
+        "Rules": "Rename or move finished files by site", "Subs": "Auto-download new videos from a channel",
+        "Vault": "Tags, notes, missing files and backups"}
+
+def install(win):
+    if getattr(win, "_vg_v15", False):
+        return
+    try:
+        win._vg_v15 = True
+        win._offpeak = OffPeak(win)
+        for text, fn in (("▦ Grid", lambda b: show_grid(win)), ("☾ Off-peak", win._offpeak.menu)):
+            b = QToolButton(); b.setText(text); b.setToolTip(TIPS[text])
+            b.clicked.connect(lambda _=False, b=b, fn=fn: fn(b))
+            win.statusBar().addPermanentWidget(b)
+            if "Off-peak" in text:
+                win._offpeak.button = b
+                win._offpeak.save()
+        QShortcut(QKeySequence("Ctrl+G"), win).activated.connect(lambda: show_grid(win))
+        import gui_auto, gui_vault
+        win._auto = gui_auto.Auto(win)
+        win._indexer = gui_vault.Indexer(win)
+        QTimer.singleShot(5000, win._indexer.run)
+        for text, fn in (("Rules", win._auto.edit_rule), ("Subs", win._auto.edit_subs),
+                         ("Vault", lambda: gui_vault.show_vault(win))):
+            b = QToolButton(); b.setText(text); b.setToolTip(TIPS[text])
+            b.clicked.connect(lambda _=False, fn=fn: fn())
+            win.statusBar().addPermanentWidget(b)
+    except Exception as e:
+        log(f"v15 extras: {e}")
+"""The Vault: provenance, hashes, tags, notes, missing files, duplicates, export."""
+import hashlib, json, sqlite3, threading, time
+from collections import Counter
+from pathlib import Path
+from PySide6.QtCore import QTimer, QSize, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import (QMessageBox, QLabel, QDialog, QVBoxLayout, QHBoxLayout, QLineEdit, QTableWidget, QTableWidgetItem,
+                               QPushButton, QComboBox, QCheckBox, QInputDialog, QFileDialog, QHeaderView)
+import settings
+from gui_common import _path_for
+from jobs import JOBS
+from gui_auto import site_of
+from gui_vault_more import background, buttons, check_sources, extra, get, record, restore
+from logging_setup import log
+
+COLS = ("id", "path", "sha256", "url", "page", "title", "uploader", "added", "tags", "notes")
+
+def db():
+    c = sqlite3.connect(Path(settings.HOME) / "vault.db", timeout=10)
+    c.execute("CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, %s)" % ", ".join(f"{k} TEXT DEFAULT ''" for k in COLS[1:]))
+    return c
+
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+def sidecar_on():
+    return (Path(settings.HOME) / "vault_sidecar.on").exists()
+
+def index_new():
+    """Record finished downloads not yet in the vault (runs off the UI thread)."""
+    c = db()
+    try:
+        known = {r[0] for r in c.execute("SELECT id FROM files")}
+        for jid, j in list(JOBS.items()):
+            path = Path(str(_path_for(j) or ""))
+            if j.get("status") != "done" or not path.is_file():
+                continue
+            if jid in known:
+                old = c.execute("SELECT path FROM files WHERE id=?", (jid,)).fetchone()
+                if old and old[0] != str(path) and not Path(old[0]).exists():
+                    c.execute("UPDATE files SET path=? WHERE id=?", (str(path), jid)); c.commit()
+                continue
+            try:
+                row = (jid, str(path), sha(path), j.get("url", ""), j.get("page_url") or j.get("referer") or "",
+                       j.get("title") or path.stem, j.get("uploader") or "", time.strftime("%Y-%m-%d"), "", "")
+                c.execute("INSERT OR IGNORE INTO files VALUES (%s)" % ",".join("?" * len(COLS)), row)
+                c.commit()
+                from gui_v15 import _thumb
+                _thumb(j)
+                if sidecar_on():
+                    Path(f"{path}.vgmeta.json").write_text(json.dumps(dict(zip(COLS, row)), indent=1), "utf-8")
+            except OSError as e:
+                log(f"vault: {path.name}: {e}")
+    finally:
+        c.close()
+
+class Indexer:
+    def __init__(self, win):
+        self.thread = None
+        self.timer = QTimer(win); self.timer.timeout.connect(self.run); self.timer.start(60000)
+
+    def run(self):
+        if not (self.thread and self.thread.is_alive()):
+            self.thread = threading.Thread(target=index_new, daemon=True); self.thread.start()
+
+def show_vault(win):
+    d = QDialog(win); d.setWindowTitle("Vault"); d.resize(900, 560); c = db()
+    search = QLineEdit(placeholderText="Search name, tags, notes, source…")
+    view = QComboBox(); view.addItems(["All", "Missing files", "Duplicates"])
+    # Smart collections: one view per source site and per tag.
+    sites, tags = set(), set()
+    for url, page, tg in c.execute("SELECT url, page, tags FROM files"):
+        sites.add(site_of({"url": url, "page_url": page}))
+        tags.update(t.strip() for t in tg.split(",") if t.strip())
+    view.addItems([f"Site: {x}" for x in sorted(sites - {""})] + [f"Tag: {x}" for x in sorted(tags)])
+    table = QTableWidget(0, 4); table.setHorizontalHeaderLabels(["Title", "Tags", "Notes", "Added"])
+    table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+    table.setIconSize(QSize(64, 40))
+    table.setSelectionBehavior(QTableWidget.SelectRows); table.setEditTriggers(QTableWidget.NoEditTriggers)
+    box = QVBoxLayout(d); top = QHBoxLayout(); bar = QHBoxLayout()
+    top.addWidget(search); top.addWidget(view); box.addLayout(top); box.addWidget(table); box.addLayout(bar)
+    hint = QLabel(); box.insertWidget(1, hint)
+    shown = []
+
+    def open_item(folder=False):
+        r = current()
+        path = r and Path(r["path"])
+        if path and path.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent if folder else path)))
+        elif r:
+            hint.setText("That file is missing. Try Relink moved.")
+
+    def refresh():
+        rows = [dict(zip(COLS, r)) for r in c.execute("SELECT %s FROM files ORDER BY added DESC" % ",".join(COLS))]
+        if view.currentIndex() == 1:
+            rows = [r for r in rows if not Path(r["path"]).exists()]
+        elif view.currentIndex() == 2:
+            seen = Counter(r["sha256"] for r in rows)
+            rows = sorted((r for r in rows if seen[r["sha256"]] > 1), key=lambda r: r["sha256"])
+        kind, _, value = view.currentText().partition(": ")
+        if kind == "Site":
+            rows = [r for r in rows if site_of({"url": r["url"], "page_url": r["page"]}) == value]
+        elif kind == "Tag":
+            rows = [r for r in rows if value in [t.strip() for t in r["tags"].split(",")]]
+        q = search.text().lower()
+        texts = dict(extra(c).execute("SELECT id, transcript FROM extra")) if q else {}
+        shown[:] = [r for r in rows if q in " ".join((r["title"], r["tags"], r["notes"], r["url"], r["path"], texts.get(r["id"], ""))).lower()]
+        table.setRowCount(len(shown))
+        hint.setText(f"{len(shown)} file(s)" if shown else
+                     "Nothing here yet. Finished downloads appear within a minute." if view.currentIndex() == 0 and not q
+                     else "Nothing matches this view.")
+        for i, r in enumerate(shown):
+            for k, key in enumerate(("title", "tags", "notes", "added")):
+                item = QTableWidgetItem(r[key]); item.setToolTip(f"{r['path']}\n{r['url']}")
+                if k == 0:
+                    thumb = Path(settings.HOME) / "thumbs" / f"grid_{r['id']}.jpg"
+                    if thumb.exists():
+                        item.setIcon(QIcon(str(thumb)))
+                table.setItem(i, k, item)
+
+    def current():
+        i = table.currentRow()
+        return shown[i] if 0 <= i < len(shown) else None
+
+    def edit(key):
+        r = current()
+        if r:
+            v, ok = QInputDialog.getText(d, key.title(), key.title(), text=r[key])
+            if ok:
+                c.execute(f"UPDATE files SET {key}=? WHERE id=?", (v, r["id"])); c.commit(); refresh()
+
+    def refetch():
+        r = current()
+        if r and r["url"]:
+            win.api.add(r["url"], page_url=r["page"] or None)
+
+    def relink():
+        folder = QFileDialog.getExistingDirectory(d, "Folder to search for moved files")
+        if not folder:
+            return
+        lost = {h: i for i, p, h in c.execute("SELECT id, path, sha256 FROM files") if not Path(p).exists()}
+        def work():
+            found, wanted = [], dict(lost)
+            for f in Path(folder).rglob("*"):
+                if not wanted:
+                    break
+                try:
+                    if f.is_file() and (h := sha(f)) in wanted:
+                        found.append((str(f), wanted.pop(h)))
+                except OSError:
+                    pass
+            return found
+        def done(found, error):
+            for path, jid in found or []:
+                c.execute("UPDATE files SET path=? WHERE id=?", (path, jid))
+            c.commit(); refresh()
+            hint.setText(str(error) if error else f"Relinked {len(found)} of {len(lost)} missing file(s).")
+        background(d, work, done)
+
+    def export():
+        path, _ = QFileDialog.getSaveFileName(d, "Export vault", "vault.json", "JSON (*.json)")
+        if path:
+            rows = c.execute("SELECT %s FROM files" % ",".join(COLS)).fetchall()
+            data = [record(c, dict(zip(COLS, r))) for r in rows]
+            Path(path).write_text(json.dumps(data, indent=1), "utf-8")
+
+    def load():
+        path, _ = QFileDialog.getOpenFileName(d, "Import vault", "", "JSON (*.json)")
+        if path:
+            try:
+                restore(c, json.loads(Path(path).read_text("utf-8")), COLS)
+                refresh()
+            except (OSError, ValueError, AttributeError) as e:
+                log(f"vault import: {e}")
+
+    table.itemDoubleClicked.connect(lambda _: open_item())
+    for text, fn in (("Open folder", lambda: open_item(True)), ("Tags", lambda: edit("tags")), ("Notes", lambda: edit("notes")), ("Re-download", refetch), ("Check source", lambda: current() and background(d, lambda r=current(): check_sources([r]), lambda text, e: QMessageBox.information(d, "Source check", str(e) if e else text))),
+                     ("Relink moved…", relink), ("Export…", export), ("Import…", load), ("Refresh", refresh)):
+        b = QPushButton(text); b.clicked.connect(lambda _=False, fn=fn: fn()); bar.addWidget(b)
+    more = QHBoxLayout(); box.addLayout(more)
+    for text, fn in buttons(win, d, c, current, shown, refresh):
+        b = QPushButton(text); b.clicked.connect(lambda _=False, fn=fn: fn()); more.addWidget(b)
+    side = QCheckBox(".vgmeta.json sidecars"); side.setChecked(sidecar_on()); bar.addWidget(side)
+    flag = Path(settings.HOME) / "vault_sidecar.on"
+    side.toggled.connect(lambda on: flag.touch() if on else flag.unlink(missing_ok=True))
+    search.textChanged.connect(refresh); view.currentIndexChanged.connect(refresh)
+    refresh(); d.exec()     # the connection stays open for tasks still running
+"""Vault extras: linked edits, transcripts, scenes, quality upgrades, media export."""
+import json, re, shutil, subprocess, threading, zipfile
+from pathlib import Path
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QInputDialog, QMessageBox, QFileDialog
+
+FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+def extra(c):
+    c.execute("CREATE TABLE IF NOT EXISTS extra (id TEXT PRIMARY KEY, parent TEXT DEFAULT '', "
+              "scenes TEXT DEFAULT '', transcript TEXT DEFAULT '')")
+    return c
+
+def put(c, jid, key, value):
+    extra(c).execute("INSERT OR IGNORE INTO extra (id) VALUES (?)", (jid,))
+    c.execute(f"UPDATE extra SET {key}=? WHERE id=?", (value, jid)); c.commit()
+
+def get(c, jid):
+    row = extra(c).execute("SELECT parent, scenes, transcript FROM extra WHERE id=?", (jid,)).fetchone()
+    return row or ("", "", "")
+
+def tool(name):
+    from engines import find_ffmpeg_dir
+    folder = find_ffmpeg_dir()
+    return str(Path(folder) / name) if folder else name
+
+def background(dialog, work, done):
+    """Run slow work off the UI thread, then hand (result, error) to done()."""
+    box = []
+    title = dialog.windowTitle()
+    dialog.setWindowTitle("Vault · working…")
+    def run():
+        try:
+            box.append((work(), None))
+        except Exception as e:
+            box.append((None, e))
+    threading.Thread(target=run, daemon=True).start()
+    timer = QTimer(dialog)
+    def poll():
+        if box:
+            timer.stop(); dialog.setWindowTitle(title); done(*box[0])
+    timer.timeout.connect(poll); timer.start(300)
+
+def scenes(path):
+    out = subprocess.run([tool("ffmpeg"), "-hide_banner", "-i", path, "-vf", "select='gt(scene,0.4)',showinfo",
+                          "-an", "-f", "null", "-"], capture_output=True, text=True, errors="ignore",
+                         timeout=900, creationflags=FLAGS)
+    if out.returncode:
+        raise RuntimeError("ffmpeg could not read this video")
+    times = [int(float(t)) for t in re.findall(r"pts_time:([\d.]+)", out.stderr)]
+    return "\n".join(f"{t // 3600}:{t // 60 % 60:02d}:{t % 60:02d}" for t in times) or "No scene changes found."
+
+def transcribe(path):
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        exe = shutil.which("whisper")
+        if not exe:
+            raise RuntimeError("Transcription needs Whisper. Install with: pip install faster-whisper\n"
+                               "(run the app from source, a packaged build will not see it)")
+        target = Path(path).parent
+        subprocess.run([exe, path, "--model", "base", "--output_format", "txt", "--output_dir", str(target)],
+                       check=True, capture_output=True, timeout=3600, creationflags=FLAGS)
+        return (target / f"{Path(path).stem}.txt").read_text("utf-8")
+    segments, _ = WhisperModel("base", compute_type="int8").transcribe(path)
+    return "\n".join(s.text.strip() for s in segments)
+
+def heights(row):
+    """(height of the local file, best height the source offers)"""
+    local = subprocess.run([tool("ffprobe"), "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=height", "-of", "csv=p=0", row["path"]], capture_output=True, text=True,
+                           timeout=30, creationflags=FLAGS).stdout.strip()
+    import yt_dlp
+    with yt_dlp.YoutubeDL({"quiet": True, "noplaylist": True}) as y:
+        info = y.extract_info(row["page"] or row["url"], download=False)
+    best = max([f.get("height") or 0 for f in info.get("formats") or [info]] or [0])
+    return int(local.split()[0].rstrip(",")) if local else 0, best
+
+def buttons(win, d, c, current, shown, refresh):
+    def note(title, text):
+        box = QMessageBox(QMessageBox.Information, title, text[:600], parent=d)
+        if len(text) > 600:
+            box.setDetailedText(text)
+        box.exec()
+
+    def slow(key, title, fn):
+        r = current()
+        if not r:
+            return
+        saved = get(c, r["id"])[{"scenes": 1, "transcript": 2}[key]]
+        if saved:
+            return note(title, saved)
+        def done(result, error):
+            if error:
+                return note(title, str(error))
+            put(c, r["id"], key, result); note(title, result or "Nothing found."); refresh()
+        background(d, lambda: fn(r["path"]), done)
+
+    def link():
+        r = current()
+        if not r:
+            return
+        others = [x for x in c.execute("SELECT id, title FROM files ORDER BY title") if x[0] != r["id"]]
+        parent = get(c, r["id"])[0]
+        now = next((t for i, t in others if i == parent), "none")
+        names = ["(no original)"] + [f"{t}  [{i}]" for i, t in others]
+        pick, ok = QInputDialog.getItem(d, "Linked edit", f"Original now: {now}\nThis file is an edit of:", names, 0, False)
+        if ok:
+            index = names.index(pick)
+            put(c, r["id"], "parent", others[index - 1][0] if index else "")
+
+    def upgrade():
+        r = current()
+        if not r or not (r["page"] or r["url"]):
+            return
+        def done(result, error):
+            if error:
+                return note("Quality", f"Could not check: {error}")
+            have, best = result
+            if not have or best <= have:
+                return note("Quality", f"No better version found (you have {have or '?'}p, source {best or '?'}p).")
+            if QMessageBox.question(d, "Quality", f"Source has {best}p, you have {have}p. Download it?") == QMessageBox.Yes:
+                win.api.add(r["page"] or r["url"], filename=f"{Path(r['path']).stem} ({best}p)")
+        background(d, lambda: heights(r), done)
+
+    def bundle():
+        path, _ = QFileDialog.getSaveFileName(d, "Export media", "vault-media.zip", "Zip (*.zip)")
+        if not path:
+            return
+        rows = list(shown)    # what the current view and search show
+        notes = {r["id"]: get(c, r["id"]) for r in rows}
+        def work():
+            count, manifest = 0, []
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
+                for r in rows:
+                    f = Path(r["path"])
+                    name = f"media/{r['id']}_{f.name}"
+                    if f.is_file():
+                        z.write(f, name); count += 1
+                    parent, sc, text = notes[r["id"]]
+                    manifest.append(dict(r, file=name, parent=parent, scenes=sc, transcript=text))
+                z.writestr("vault.json", json.dumps(manifest, indent=1))
+            return count
+        background(d, work, lambda n, e: note("Export", str(e) if e else f"Exported {n} of {len(rows)} files."))
+
+    def import_media():
+        archive, _ = QFileDialog.getOpenFileName(d, "Import media export", "", "Zip (*.zip)")
+        folder = archive and QFileDialog.getExistingDirectory(d, "Restore files into")
+        if not folder:
+            return
+        def done(records, error):
+            if error:
+                return note("Import", str(error))
+            cols = [x[1] for x in c.execute("PRAGMA table_info(files)")]
+            restore(c, records, cols); refresh()
+            note("Import", f"Restored {sum(bool(r['path']) for r in records)} of {len(records)} files.")
+        background(d, lambda: unpack(archive, folder), done)
+
+    def all_sources():
+        rows = list(shown)
+        background(d, lambda: check_sources(rows), lambda text, e: note("Sources", str(e) if e else text))
+
+    return (("Import media…", import_media), ("Check all sources", all_sources), ("Link edit…", link), ("Scenes", lambda: slow("scenes", "Scenes", scenes)),
+            ("Transcript", lambda: slow("transcript", "Transcript", transcribe)),
+            ("Better quality?", upgrade), ("Export media…", bundle))
+
+def record(c, row):
+    parent, sc, text = get(c, row["id"])
+    return dict(row, parent=parent, scenes=sc, transcript=text)
+
+def restore(c, records, cols):
+    """Insert exported records, including edit links, scenes and transcripts."""
+    for r in records:
+        values = [str(r.get(k, "")) for k in cols]
+        c.execute("INSERT OR IGNORE INTO files VALUES (%s)" % ",".join("?" * len(cols)), values)
+        if r.get("path") and Path(r["path"]).is_file():     # repoint a record whose file was missing
+            old = c.execute("SELECT path FROM files WHERE id=?", (r["id"],)).fetchone()
+            if old and not Path(old[0]).is_file():
+                c.execute("UPDATE files SET path=? WHERE id=?", (r["path"], r["id"]))
+        for key in ("parent", "scenes", "transcript"):
+            if r.get(key) and not get(c, r["id"])[("parent", "scenes", "transcript").index(key)]:
+                put(c, r["id"], key, str(r[key]))
+    c.commit()
+
+def unpack(archive, folder):
+    """Extract a media export. Only plain file names are used, and nothing is overwritten."""
+    with zipfile.ZipFile(archive) as z:
+        records = json.loads(z.read("vault.json"))
+        inside = set(z.namelist())
+        for r in records:
+            member = str(r.get("file", ""))
+            name = Path(member.replace("\\", "/")).name
+            r["path"] = ""
+            if member not in inside or not name:
+                continue
+            dest = Path(folder) / name
+            if not dest.exists():
+                with z.open(member) as src, open(dest, "wb") as out:
+                    shutil.copyfileobj(src, out)
+            r["path"] = str(dest)
+    return records
+
+def check_sources(rows):
+    import urllib.error, urllib.request
+    gone, unsure = [], 0
+    for r in rows:
+        link = r["page"] or r["url"]
+        if not link.lower().startswith(("http://", "https://")):
+            continue
+        try:
+            req = urllib.request.Request(link, method="HEAD", headers={"User-Agent": "Mozilla/5.0"})
+            urllib.request.urlopen(req, timeout=8).close()
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 410):
+                gone.append(r["title"])
+            else:
+                unsure += 1
+        except (OSError, ValueError):
+            unsure += 1
+    return f"{len(gone)} gone, {unsure} could not be checked.\n" + "\n".join(gone)
 """Job lifecycle: registry, state, SQLite persistence, new_job."""
 from urllib.parse import urlparse
 import atexit
@@ -18098,6 +19333,7 @@ import settings
 from settings import (STATE, category_for, safe_filename, guess_filename, detect_type,
                       guess_ext_from_head, stat_for, is_junk_stem, clean_title,
                       generated_name, source_site_for)
+from failures import failure_code
 from logging_setup import log
 import vg_db
 
@@ -18185,7 +19421,11 @@ _ARCHIVE_SWEEP_SECS = 600     # how often old failures are archived while runnin
 
 def _persistable(j):
     """Plain (non-Event) view of a job: what is written to the database."""
-    return {k: v for k, v in list(j.items()) if k not in _NOT_PERSISTED}
+    snap = {k: v for k, v in list(j.items()) if k not in _NOT_PERSISTED}
+    if snap.get("status") == "error" and j.get("error"):
+        # v14: keep the reason (a short code, never the raw text).
+        snap["fail_code"] = failure_code(j["error"], j.get("error_kind"))
+    return snap
 
 
 def _flush_now():
@@ -18817,8 +20057,10 @@ def transition(j, event):
     j["status"] = nxt.value
     if ev is JobEvent.FAIL:
         j["failed_ts"] = time.time()   # lets the GUI hide old failures
+        j.pop("fail_code", None)       # belongs to an earlier failure
     elif ev is JobEvent.RESUME:
         j["failed_ts"] = None
+        j.pop("fail_code", None)
         # v13: a failed row that is retried leaves the archive.
         j["archived"] = False
         j["archived_ts"] = None
@@ -19646,6 +20888,65 @@ if __name__ == "__main__":
     except BaseException:
         _log("supervisor crashed:\n" + traceback.format_exc()[-1500:])
         raise
+"""Which copied text counts as a downloadable link (clipboard_monitor)."""
+
+from urllib.parse import urlparse
+
+from settings import category_for
+
+_MEDIA_HOSTS = ("youtube.com", "youtu.be", "vimeo.com", "dailymotion.com",
+                "twitch.tv", "twitter.com", "x.com", "reddit.com", "v.redd.it",
+                "tiktok.com", "instagram.com", "soundcloud.com", "suno.com",
+                "streamable.com", "bandcamp.com")
+_PAGE_EXTS = (".html", ".htm", ".php", ".asp", ".aspx", ".jsp")
+
+
+def downloadable_link(text):
+    """The URL when `text` is one link to a file or a known media page,
+    else ''."""
+    url = str(text or "").strip()
+    if not url or len(url) > 4000 or any(c.isspace() for c in url):
+        return ""
+    try:
+        p = urlparse(url)
+        host = (p.hostname or "").lower()
+    except ValueError:
+        return ""
+    if p.scheme not in ("http", "https") or not host:
+        return ""
+    path = p.path.lower()
+    if path.endswith((".m3u8", ".mpd")):
+        return url
+    # A media site's front page is not a download.
+    if any(host == h or host.endswith("." + h) for h in _MEDIA_HOSTS):
+        return url if path.strip("/") else ""
+    name = path.rsplit("/", 1)[-1]
+    if "." in name and not name.endswith(_PAGE_EXTS) and category_for(name) != "Other":
+        return url
+    return ""
+"""Date and Site filters for the download list (v15). No Qt."""
+
+import time
+
+DATE_CHOICES = (("Any time", None), ("Today", 0), ("Last 7 days", 7), ("Last 30 days", 30))
+
+
+def since_timestamp(days, now=None):
+    """Earliest timestamp to show. 0 = since local midnight, None = no limit."""
+    if days is None:
+        return 0
+    now = time.time() if now is None else now
+    if days == 0:
+        t = time.localtime(now)
+        return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1))
+    return now - days * 86400
+
+
+def filter_rows(rows, site="", days=None, now=None):
+    since = since_timestamp(days, now)
+    return [j for j in rows
+            if (not site or j.get("source_site") == site)
+            and (not since or (j.get("completed_ts") or j.get("created_ts") or 0) >= since)]
 """Logging configuration: in-memory queue (GUI log strip) + rotating file log."""
 import logging
 import queue
@@ -21110,6 +22411,51 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+"""Send a file to the Windows Recycle Bin (v15). Stdlib only."""
+
+import os
+import sys
+
+_FO_DELETE = 3
+_FOF_SILENT = 0x0004
+_FOF_NOCONFIRMATION = 0x0010
+_FOF_ALLOWUNDO = 0x0040            # this is what means "Recycle Bin"
+_FOF_NOERRORUI = 0x0400
+# Windows warns before deleting for good (network drive, bin turned off,
+# file too big for the bin) instead of doing it silently.
+_FOF_WANTNUKEWARNING = 0x4000
+
+_IN_USE = (5, 32, 33, 0x78)        # access denied / sharing violations
+
+
+def send_to_recycle_bin(path):
+    """Recycle one file. Raises PermissionError when it is in use and OSError
+    for any other failure. Off Windows (tests, source runs elsewhere) there
+    is no Recycle Bin call here, so the file is removed."""
+    if sys.platform != "win32":
+        os.remove(path)
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT),
+                    ("pFrom", ctypes.c_void_p), ("pTo", ctypes.c_void_p),
+                    ("fFlags", wintypes.WORD), ("fAnyOperationsAborted", wintypes.BOOL),
+                    ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", ctypes.c_void_p)]
+
+    # The list of names ends with TWO nulls (the buffer adds the second).
+    names = ctypes.create_unicode_buffer(os.path.abspath(str(path)) + "\0")
+    op = SHFILEOPSTRUCTW()
+    op.wFunc = _FO_DELETE
+    op.pFrom = ctypes.addressof(names)
+    op.fFlags = (_FOF_ALLOWUNDO | _FOF_NOCONFIRMATION | _FOF_SILENT
+                 | _FOF_NOERRORUI | _FOF_WANTNUKEWARNING)
+    code = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if code in _IN_USE:
+        raise PermissionError(f"{path} is in use")
+    if code or op.fAnyOperationsAborted:
+        raise OSError(f"Windows could not recycle the file (code {code})")
 """Recording upload and file toolkit routes."""
 
 import os
@@ -21373,6 +22719,13 @@ def _int_arg(name, default):
     if v < 0:
         raise ValueError(f"{name} must not be negative")
     return v
+
+
+@jobs_bp.route("/sites", methods=["GET"])
+def sites():
+    """Every source site in the unarchived history, for the Site filter."""
+    found = {j.get("source_site") for j in list(JOBS.values()) if not j.get("archived")}
+    return jsonify({"sites": sorted(s for s in found if s)})
 
 
 @jobs_bp.route("/jobs", methods=["GET"])
@@ -21655,6 +23008,7 @@ from downloader import _CREATE_NO_WINDOW, _WORKERS
 from engines import clear_youtube_cooldown, find_ffmpeg_dir
 from jobs import JobEvent, JobPhase, JOBS, reorder_job, repair_status, save_jobs_snapshot, set_phase, transition, set_archived
 from logging_setup import log
+from recycle import send_to_recycle_bin
 from settings import _dest_for, _unique_path, stat_for
 from api import _safe_in_roots, cleanup_partial_files
 
@@ -21827,7 +23181,7 @@ def delete_job_and_file(job_id):
     removed = []
     for t in targets:
         try:
-            os.remove(t)
+            send_to_recycle_bin(t)
             removed.append(str(t))
         except PermissionError:
             return jsonify({"error": f"{t.name} is in use by another program. Close it and try again."}), 409
@@ -23772,6 +25126,57 @@ def archive_add(extractor, vid):
 
 def icons_dir():
     return HOME / "icons"
+"""The "Abort if slower than" setting (min_speed_kbps).
+
+Pure helper (no Qt, no I/O): a download feeds it its running byte count and
+it says when the average rate stayed under the floor for a whole grace
+window.
+"""
+
+import time
+
+
+class SlowGuard:
+    def __init__(self, min_kbps, grace_sec=30, clock=time.monotonic):
+        self.min_kbps = max(0, int(min_kbps or 0))
+        self.grace_sec = max(5, int(grace_sec or 30))
+        self._clock = clock
+        self.reset()
+
+    def reset(self):
+        """Forget the current window (start, pause, resume)."""
+        self._start = None
+        self._bytes = 0
+
+    def too_slow(self, done_bytes):
+        if not self.min_kbps:
+            return False
+        now = self._clock()
+        # A smaller count means a new file (yt-dlp: video, then audio).
+        if self._start is None or done_bytes < self._bytes:
+            self._start, self._bytes = now, done_bytes
+            return False
+        elapsed = now - self._start
+        if elapsed < self.grace_sec:
+            return False
+        rate = (done_bytes - self._bytes) / elapsed / 1024
+        self._start, self._bytes = now, done_bytes
+        return rate < self.min_kbps
+
+    def message(self):
+        return (f"Too slow: under {self.min_kbps} KB/s for {self.grace_sec}s "
+                f"(Settings, \"Abort if slower than\")")
+
+
+def guard_for(state, speed_limit_kbps=0):
+    """SlowGuard from settings. It is off when the user's own speed limit,
+    shared across the parallel jobs, could put a job under the floor."""
+    floor = int(state.get("min_speed_kbps") or 0)
+    limit = int(speed_limit_kbps or 0)
+    jobs = max(1, int(state.get("max_concurrent") or 1))
+    if limit > 0 and limit / jobs <= floor:
+        floor = 0
+    return SlowGuard(floor, state.get("min_speed_grace_sec", 30))
 """sounds.py: completion sound for Video Grabber (v5.5).
 
 The old behavior was winsound.MessageBeep, which plays a Windows *system*
@@ -26785,6 +28190,48 @@ def test_search_finds_non_ascii_names(client, auth):
     assert _search(client, auth, "caf") == {jid}
     assert _search(client, auth, "cafe") == {jid}          # diacritics folded
     assert _search(client, auth, "%E4%B8%AD%E6%96%87%E8%A7%86%E9%A2%91") == {jid}
+
+
+def test_failure_reason_survives_a_restart_without_the_raw_error():
+    jid = _mk("f.mp4")
+    jobs_mod.transition(api.JOBS[jid], jobs_mod.JobEvent.START)
+    jobs_mod.transition(api.JOBS[jid], jobs_mod.JobEvent.FAIL)
+    api.JOBS[jid]["error"] = "HTTP 404 https://example.com/f?sig=secret"
+    _restart()
+    assert api.JOBS[jid]["fail_code"] == "gone"
+    assert not api.JOBS[jid].get("error")
+    jobs_mod.transition(api.JOBS[jid], jobs_mod.JobEvent.RESUME)
+    assert "fail_code" not in api.JOBS[jid]
+
+
+def test_sniffed_other_download_moves_to_its_category(tmp_path, monkeypatch):
+    import downloader
+    monkeypatch.setitem(settings.STATE, "output_dir", str(tmp_path))
+    monkeypatch.setitem(settings.STATE, "per_category_dirs", {})
+    src = tmp_path / "Other" / "clip.mp4"
+    src.parent.mkdir()
+    src.write_bytes(b"x")
+    job = {"category": "Other", "filename": "clip.mp4"}
+    out = downloader.file_into_category(job, src)
+    assert job["category"] != "Other"
+    assert out == tmp_path / job["category"] / "clip.mp4" and out.is_file()
+    assert not src.exists()
+
+
+def test_sites_route_and_delete_file_uses_the_recycle_bin(client, auth, tmp_path, monkeypatch):
+    import routes_job_actions
+    jid = _mk("r.mp4", url="https://site.example/r.mp4")
+    assert "site.example" in client.get("/sites", headers=auth).get_json()["sites"]
+    sent = []
+    monkeypatch.setattr(routes_job_actions, "send_to_recycle_bin", sent.append)
+    monkeypatch.setattr(api, "_allowed_roots", lambda: [tmp_path.resolve()])
+    monkeypatch.setitem(settings.STATE, "output_dir", str(tmp_path))
+    monkeypatch.setitem(settings.STATE, "per_category_dirs", {})
+    dest = settings._dest_for(api.JOBS[jid])
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(b"x")
+    assert client.post(f"/delete-file/{jid}", headers=auth).status_code == 200
+    assert sent == [dest.resolve()]
 # test_harness.py - Supervisor Architecture acceptance tests (contract §9).
 #
 # Every claim in the contract maps to an assertion here. The harness runs
@@ -30720,7 +32167,7 @@ const BACKEND_BASE = "http://127.0.0.1:5757";
 // Batch 1: shared modules. Loaded first so every later line can log and use the
 // pure helpers. vglog.js = ring-buffer logger, vgchrome.js = API reliability +
 // capability detection, vgcore.js = pure helpers (names, inspector, schedules).
-importScripts("vglog.js", "vgchrome.js", "vgcore.js");
+importScripts("notify-guard.js", "vglog.js", "vgchrome.js", "vgcore.js");
 VGLOG.setContext("sw");
 VGLOG.hydrate();
 
@@ -32438,6 +33885,77 @@ VGLOG.info("boot", "service worker ready v" + chrome.runtime.getManifest().versi
     }
   });
 })();
+// bg-companion.js: companion pet messages for the panel. Loaded by background.js after bg-library.js:
+//   try { importScripts("bg-companion.js"); } catch (e) { VGLOG.error("boot", "bg-companion.js failed to load", e); }
+// The token never leaves the background worker. The panel only sends the four message types below.
+(function () {
+  "use strict";
+  const B = self.VGBG, C = self.VGCORE, L = self.VGLOG;
+  if (!B || !C || !L) {
+    try { console.warn("bg-companion.js: VGBG/VGCORE/VGLOG are not ready, companion messages are disabled. It must load after bg-library.js."); } catch (e) { /* ignore */ }
+    return;
+  }
+
+  const ACTIONS = new Set(["pet", "feed", "play", "nap", "enable", "disable"]);
+  const SPRITE_NAME = /^[a-z0-9_-]+\.png$/i;
+  const spriteCache = new Map();          // sheet name -> data URL (sheets are small and never change)
+  let manifest = null, manifestAt = 0;
+
+  async function app(path, opts) {
+    opts = opts || {};
+    if (!(await B.checkBackend())) return { ok: false, offline: true, error: "Video Grabber app isn't running." };
+    try {
+      const { res, unpaired } = await B.authedFetch(path, {
+        method: opts.method || "GET",
+        headers: opts.body ? { "Content-Type": "application/json" } : {},
+        body: opts.body ? JSON.stringify(opts.body) : undefined,
+      });
+      if (unpaired) return { ok: false, error: "Not paired yet.", code: "not_paired" };
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return { ok: false, status: res.status, data, error: (data && data.error) || ("HTTP " + res.status) };
+      return { ok: true, status: res.status, data };
+    } catch (e) {
+      const c = C.classifyError(e);
+      return { ok: false, error: c.message, code: c.code };
+    }
+  }
+
+  B.on("COMPANION_STATE", async () => app("/companion"));
+
+  B.on("COMPANION_MANIFEST", async () => {
+    if (manifest && Date.now() - manifestAt < 300000) return { ok: true, data: manifest };
+    const r = await app("/companion/manifest");
+    if (r.ok) { manifest = r.data; manifestAt = Date.now(); }
+    return r;
+  });
+
+  B.on("COMPANION_ACTION", async (msg) => {
+    const action = String((msg && msg.action) || "");
+    if (!ACTIONS.has(action)) return { ok: false, error: "Unknown action." };
+    return app("/companion/action", { method: "POST", body: { action } });
+  });
+
+  B.on("COMPANION_SPRITE", async (msg) => {
+    const name = String((msg && msg.name) || "");
+    if (!SPRITE_NAME.test(name)) return { ok: false, error: "Bad sprite name." };
+    if (spriteCache.has(name)) return { ok: true, data: { dataUrl: spriteCache.get(name) } };
+    if (!(await B.checkBackend())) return { ok: false, offline: true, error: "Video Grabber app isn't running." };
+    try {
+      const { res, unpaired } = await B.authedFetch("/companion/sprite/" + encodeURIComponent(name));
+      if (unpaired) return { ok: false, error: "Not paired yet.", code: "not_paired" };
+      if (!res.ok) return { ok: false, error: "HTTP " + res.status };
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      const dataUrl = "data:image/png;base64," + btoa(bin);
+      spriteCache.set(name, dataUrl);
+      return { ok: true, data: { dataUrl } };
+    } catch (e) {
+      const c = C.classifyError(e);
+      return { ok: false, error: c.message, code: c.code };
+    }
+  });
+})();
 // bg-features.js: Batch 2 features that live in the service worker. Loaded by
 // background.js through importScripts() once the core (sniffer, app client,
 // dispatcher) is ready, and talks to it only through the VGBG object, so the
@@ -33017,6 +34535,241 @@ VGLOG.info("boot", "service worker ready v" + chrome.runtime.getManifest().versi
     return { ok: true, removed };
   });
   L.info("library", "bg-library ready");
+})();
+// companion-anim.js: the same frame sequencing the desktop app uses (backend/companion/animation.py).
+// Timing comes from the manifest ("animation"), so both sides stay in step. Pure, no DOM.
+(function (root) {
+  "use strict";
+  const DEFAULTS = {
+    fps: { idle: 4, content: 4, happy: 4, curious: 3, sleeping: 2, sad: 2, excited: 6, celebrating: 6, wobble: 5, cracked: 4 },
+    bob: { idle: [900, 1], content: [900, 1], happy: [500, 1], curious: [700, 1], sleeping: [1600, 1], sad: [0, 0],
+           excited: [350, 2], celebrating: [300, 3], wobble: [0, 0], cracked: [500, 1] },
+    blink_period_ms: 4700,
+    blink_hold_ms: 150,
+  };
+
+  function mergeCfg(animation) {
+    const out = { fps: { ...DEFAULTS.fps }, bob: { ...DEFAULTS.bob },
+                  blink_period_ms: DEFAULTS.blink_period_ms, blink_hold_ms: DEFAULTS.blink_hold_ms };
+    if (animation) {
+      if (animation.fps) Object.assign(out.fps, animation.fps);
+      if (animation.bob) Object.assign(out.bob, animation.bob);
+      if (animation.blink_period_ms) out.blink_period_ms = animation.blink_period_ms;
+      if (animation.blink_hold_ms) out.blink_hold_ms = animation.blink_hold_ms;
+    }
+    return out;
+  }
+
+  function Animator(entry, animation) {
+    this.entry = entry || {};
+    this.cfg = mergeCfg(animation);
+  }
+  Animator.prototype.framesFor = function (pose) {
+    const frames = this.entry.frames || {};
+    const seq = frames[pose] || frames.idle || [0];
+    return seq.map((n) => Number(n) | 0);
+  };
+  Animator.prototype.blinkActive = function (t) {
+    const period = Math.max(1000, Number(this.cfg.blink_period_ms) | 0);
+    const hold = Math.max(50, Number(this.cfg.blink_hold_ms) | 0);
+    return ((t * 1000) % period) >= period - hold;
+  };
+  // returns { index, dy }: frame number in the sheet and the vertical bob in sprite pixels
+  Animator.prototype.frame = function (pose, t) {
+    const seq = this.framesFor(pose);
+    const fps = Number(this.cfg.fps[pose]) || 4;
+    let index = seq[Math.floor(t * fps) % seq.length];
+    const blink = this.entry.blink;
+    if (blink !== null && blink !== undefined && (pose === "idle" || pose === "content") && this.blinkActive(t)) index = Number(blink) | 0;
+    const bob = this.cfg.bob[pose] || [0, 0];
+    let dy = 0;
+    if (bob[0] && bob[1]) dy = Math.floor((t * 1000) / bob[0]) % 2 ? (bob[1] | 0) : 0;
+    return { index, dy };
+  };
+  function sheetCell(index, columns, size) {
+    const cols = Math.max(1, columns | 0), s = size || 64;
+    return { x: (index % cols) * s, y: Math.floor(index / cols) * s };
+  }
+
+  const api = { Animator, sheetCell };
+  if (typeof module !== "undefined" && module.exports) module.exports = api; else root.VGCAnim = api;
+})(typeof self !== "undefined" ? self : this);
+// companion-panel.js: adds a "Pal" tab to the popup and side panel. Load it after panel.js and
+// companion-anim.js. It does not edit panel.js: it adds its own nav button and pane to the same
+// containers and hides itself when any other tab is chosen. Every value from the app goes in with
+// textContent, never innerHTML. All data comes from the background worker (COMPANION_* messages);
+// when the app is off or unreachable the tab says so and never invents progress.
+(function () {
+  "use strict";
+  const C = window.VGCORE, X = window.VGCHROME, A = window.VGCAnim;
+  if (!C || !X || !A) return;
+  const $ = (id) => document.getElementById(id);
+  const nav = $("vgnav"), mount = $("vgviews");
+  if (!nav || !mount) return;                              // panel.js has not built the shell
+
+  function h(tag, attrs, ...kids) {
+    const el = document.createElement(tag);
+    for (const k of Object.keys(attrs || {})) {
+      const v = attrs[k];
+      if (v == null || v === false) continue;
+      if (k === "class") el.className = v;
+      else if (k === "text") el.textContent = v;
+      else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
+      else if (v === true) el.setAttribute(k, "");
+      else el.setAttribute(k, String(v));
+    }
+    for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+    return el;
+  }
+  const send = (msg) => X.send(msg);
+
+  // ----------------------------------------------------------------- styles --
+  const style = document.createElement("style");
+  style.textContent = [
+    ".vgc-stage{display:flex;flex-direction:column;align-items:center;padding:10px 6px 4px;border:1px solid var(--bd);background:var(--panel);border-radius:var(--r);margin-bottom:8px}",
+    ".vgc-sprite{width:128px;height:134px;position:relative;overflow:hidden}",
+    ".vgc-sprite i{position:absolute;left:0;top:3px;width:128px;height:128px;background-repeat:no-repeat;image-rendering:pixelated}",
+    ".vgc-name{font-size:14px;font-weight:700;margin:2px 0 0}",
+    ".vgc-sub{font-size:11px;color:var(--mu);margin:2px 0 6px;text-align:center}",
+    ".vgc-say{font-size:12px;padding:6px 10px;border:1px solid var(--bd-hi,var(--bd));border-radius:12px;background:var(--elev);margin:4px 0 2px;max-width:100%;text-align:center}",
+    ".vgc-need{display:grid;grid-template-columns:70px 1fr 28px;gap:6px;align-items:center;font-size:11px;color:var(--mu);margin:3px 0}",
+    ".vgc-need b{font-weight:400;text-align:right}",
+    ".vgc-acts{display:flex;gap:5px;margin:8px 0}",
+    ".vgc-acts button{flex:1}",
+    ".vgc-note{font-size:11px;color:var(--mu);margin-top:6px}",
+  ].join("\n");
+  document.head.append(style);
+
+  // ------------------------------------------------------------- nav + pane --
+  const btn = h("button", { id: "nav-pal", role: "tab", "aria-selected": "false", "aria-controls": "pane-pal", tabindex: "0", text: "Pal", onclick: open });
+  nav.append(btn);
+  const pane = h("section", { id: "pane-pal", class: "pview", role: "tabpanel", "aria-labelledby": "nav-pal" });
+  mount.append(pane);
+
+  let animTimer = null, pollTimer = null, t0 = performance.now();
+  let manifest = null, snap = null, sprite = { name: "", url: "", entry: null }, animator = null, animKey = "";
+  let spriteEl = null, toastText = "", lastSig = null;
+
+  function open() {
+    for (const b of nav.querySelectorAll("button")) { const on = b === btn; b.setAttribute("aria-selected", on ? "true" : "false"); b.tabIndex = on ? 0 : -1; }
+    if ($("mainView")) $("mainView").style.display = "none";
+    if ($("settingsView")) $("settingsView").style.display = "none";
+    for (const p of mount.querySelectorAll(".pview")) p.classList.toggle("on", p === pane);
+    start();
+  }
+  function stop() {
+    clearInterval(animTimer); clearInterval(pollTimer); animTimer = pollTimer = null;
+    pane.classList.remove("on");
+    btn.setAttribute("aria-selected", "false");
+  }
+  // Another tab (or the settings cog) was chosen: panel.js shows its own pane, we step aside.
+  nav.addEventListener("click", (e) => { const b = e.target.closest("button"); if (b && b !== btn) stop(); }, true);
+  nav.addEventListener("keydown", (e) => { if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && pane.classList.contains("on")) stop(); }, true);
+  const cog = $("btnCog");
+  if (cog) cog.addEventListener("click", stop);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) { clearInterval(animTimer); clearInterval(pollTimer); animTimer = pollTimer = null; }
+    else if (pane.classList.contains("on")) start();
+  });
+
+  function start() {
+    t0 = performance.now();
+    refresh(true);
+    clearInterval(pollTimer);
+    pollTimer = setInterval(() => refresh(false), 5000);
+  }
+  function startAnim() {
+    clearInterval(animTimer);
+    if (snap && snap.enabled && snap.animations !== false) animTimer = setInterval(paint, 100);
+  }
+
+  // ---------------------------------------------------------------- loading --
+  async function refresh(force) {
+    const [s, m] = await Promise.all([send({ type: "COMPANION_STATE" }), manifest ? Promise.resolve({ ok: true, data: manifest }) : send({ type: "COMPANION_MANIFEST" })]);
+    if (!s || !s.ok) { lastSig = null; render({ error: (s && s.error) || "Could not reach the app.", offline: !!(s && s.offline) }); return; }
+    if (m && m.ok) manifest = m.data;
+    snap = s.data;
+    const sig = JSON.stringify(snap) + "|" + (manifest ? 1 : 0) + "|" + (sprite.url ? 1 : 0);
+    if (!force && !toastText && sig === lastSig) return;     // nothing changed: do not rebuild the pane
+    lastSig = sig;
+    if (snap.enabled && manifest) await ensureSprite();
+    render();
+  }
+
+  async function ensureSprite() {
+    const stage = snap.stage;
+    const entry = stage === "egg" ? manifest.egg : (manifest.species || []).find((x) => x.id === snap.species) || (manifest.species || [])[0];
+    if (!entry) return;
+    if (sprite.name !== entry.sheet || !sprite.url) {
+      const r = await send({ type: "COMPANION_SPRITE", name: entry.sheet });
+      if (r && r.ok) sprite = { name: entry.sheet, url: r.data.dataUrl, entry };
+    }
+    sprite.entry = entry;
+    const key = snap.species + "|" + stage;
+    if (key !== animKey) { animator = new A.Animator(entry, manifest.animation); animKey = key; }
+  }
+
+  // --------------------------------------------------------------- rendering --
+  function need(label, value) {
+    return h("div", { class: "vgc-need" }, h("span", { text: label }), h("div", { class: "bar" }, h("i", { style: "width:" + Math.max(0, Math.min(100, value)) + "%" })), h("b", { text: String(value) }));
+  }
+
+  function render(problem) {
+    pane.textContent = "";
+    spriteEl = null;
+    clearInterval(animTimer); animTimer = null;
+    if (problem) {
+      toastText = "";
+      pane.append(h("div", { class: "pmsg warn", text: problem.offline ? "The Video Grabber app is not running, so your pal is asleep." : problem.error }));
+      return;
+    }
+    if (!snap.enabled) {
+      pane.append(h("div", { class: "vgc-stage" },
+        h("div", { class: "vgc-name", text: "Your companion is off" }),
+        h("div", { class: "vgc-sub", text: "Turn it on to hatch an egg, earn XP from downloads, and play mini-games on the handheld." }),
+        h("button", { class: "pbtn pri", text: "Turn on companion", onclick: () => act("enable") })));
+      return;
+    }
+    spriteEl = h("i", {});
+    const nxt = snap.next_stage;
+    pane.append(
+      h("div", { class: "vgc-stage" },
+        h("div", { class: "vgc-sprite" }, spriteEl),
+        h("div", { class: "vgc-name", text: snap.name + " the " + snap.stage[0].toUpperCase() + snap.stage.slice(1) }),
+        h("div", { class: "vgc-sub", text: "Level " + snap.level + "  \u2022  " + snap.coins + " treats  \u2022  " + snap.streak + "-day streak" + (nxt ? "  \u2022  " + (snap.stage === "egg" ? "hatches" : "grows up") + " at level " + nxt.level : "") }),
+        (toastText || snap.bubbles) ? h("div", { class: "vgc-say", text: toastText || snap.speech }) : null,
+        h("div", { class: "bar", style: "width:90%" }, h("i", { style: "width:" + Math.round(100 * snap.xp / Math.max(1, snap.xp_needed)) + "%" })),
+        h("div", { class: "vgc-sub", text: snap.xp + " / " + snap.xp_needed + " XP" })),
+      need("Hunger", snap.hunger), need("Energy", snap.energy), need("Affection", snap.affection),
+      h("div", { class: "vgc-acts" },
+        h("button", { class: "pbtn", text: "Feed", onclick: () => act("feed") }),
+        h("button", { class: "pbtn", text: "Play", onclick: () => act("play") }),
+        h("button", { class: "pbtn", text: "Pet", onclick: () => act("pet") }),
+        h("button", { class: "pbtn", text: "Nap", onclick: () => act("nap") })),
+      h("div", { class: "vgc-note", text: "Finish downloads in the app to earn XP. Play mini-games from the Companion menu: they use the handheld's D-pad." }));
+    if (!manifest || !sprite.url) pane.append(h("div", { class: "pmsg warn", text: "Artwork is not available right now. Your pal's stats still update." }));
+    toastText = "";
+    paint();
+    startAnim();
+  }
+
+  function paint() {
+    if (!spriteEl || !snap || !animator || !sprite.url || !manifest) return;
+    const fs = manifest.frame_size || 64, sc = 2, entry = sprite.entry;
+    const animate = snap.animations !== false;
+    const f = animator.frame(snap.pose, animate ? (performance.now() - t0) / 1000 : 0);
+    const cell = A.sheetCell(f.index, entry.columns, fs);
+    spriteEl.style.backgroundImage = "url(" + sprite.url + ")";
+    spriteEl.style.backgroundSize = (entry.columns * fs * sc) + "px " + (entry.rows * fs * sc) + "px";
+    spriteEl.style.backgroundPosition = (-cell.x * sc) + "px " + (-cell.y * sc) + "px";
+    spriteEl.style.transform = "translateY(" + (animate ? -f.dy * sc : 0) + "px)";
+  }
+
+  async function act(action) {
+    const r = await send({ type: "COMPANION_ACTION", action });
+    if (!r || !r.ok) toastText = (r && (r.error || (r.data && r.data.error))) || "Not now.";
+    await refresh();
+  }
 })();
 // companion-anim.js: the same frame sequencing the desktop app uses (backend/companion/animation.py).
 // Timing comes from the manifest ("animation"), so both sides stay in step. Pure, no DOM.
@@ -36299,155 +38052,34 @@ VGLOG.info("boot", "service worker ready v" + chrome.runtime.getManifest().versi
     }
   }, false);
 })();
-// Sweep (v4.5.1): a rejected storage read used to abort this whole async block at
-// the first await, leaving Save and Test dead. Reads now fall back to {} (and
-// blobHookEnabled undefined means ON, matching content.js).
-async function safeGet(keys) {
-  try { return (await chrome.storage.local.get(keys)) || {}; } catch (e) { return {}; }
-}
-(async () => {
-  const tokenInput = document.getElementById("token");
-  const statusEl = document.getElementById("status");
-  const interceptCheckbox = document.getElementById("interceptDownloads");
-  const gestureCheckbox = document.getElementById("interceptNeedsGesture");
-  const ignoreInput = document.getElementById("interceptIgnore");
-
-  // B9 (v4.5.1): the change listener is registered BEFORE the first await so no
-  // change can slip past it. If vgSettings changes while the initial read is
-  // still in flight, that read holds an older snapshot: changedSinceLoad makes
-  // the initial reads below skip their checkbox updates and their migration write.
-  let changedSinceLoad = false;
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === "local" && changes[VG_SETTINGS_KEY]) {
-      changedSinceLoad = true;
-      const nv = vgNormalize(changes[VG_SETTINGS_KEY].newValue);
-      interceptCheckbox.checked = !!nv.interceptDownloads;
-      gestureCheckbox.checked = nv.interceptNeedsGesture;
-      if (document.activeElement !== ignoreInput) ignoreInput.value = nv.interceptIgnore;
-    }
-  });
-
-  const { apiToken } = await safeGet("apiToken");
-  if (apiToken) tokenInput.value = apiToken;
-  // Batch 3: the switch lives in vgSettings (vgsettings.js) — the same value
-  // the popup's Downloads toggle edits, and the one background.js reads.
-  // The old standalone "interceptDownloads" key is only a migration
-  // fallback: if vgSettings has never carried the switch, adopt the legacy
-  // value once (mirrors the migration in background.js).
-  {
-    const stored = await safeGet([VG_SETTINGS_KEY, "interceptDownloads"]);
-    const rawVg = stored[VG_SETTINGS_KEY];
-    if (changedSinceLoad) {
-      // B9: a newer value already reached the checkbox through the listener.
-    } else if (!(rawVg && typeof rawVg.interceptDownloads === "boolean")
-        && typeof stored.interceptDownloads === "boolean") {
-      const adopted = vgNormalize({ ...(rawVg || {}), interceptDownloads: stored.interceptDownloads });
-      try { await chrome.storage.local.set({ [VG_SETTINGS_KEY]: adopted }); } catch (e) {}
-      interceptCheckbox.checked = adopted.interceptDownloads;
-    } else {
-      interceptCheckbox.checked = !!vgNormalize(rawVg).interceptDownloads;
-    }
-  }
-  interceptCheckbox.addEventListener("change", async () => {
-    const cur = vgNormalize((await chrome.storage.local.get(VG_SETTINGS_KEY))[VG_SETTINGS_KEY]);
-    await chrome.storage.local.set({
-      [VG_SETTINGS_KEY]: { ...cur, interceptDownloads: interceptCheckbox.checked },
+// notify-guard.js: the same notification is shown at most once per 10 minutes,
+// so a closed desktop app can't flood the screen.
+(() => {
+  const api = chrome.notifications;
+  if (!api?.create || api.__vgGuarded) return;
+  const real = api.create.bind(api);
+  const QUIET = 10 * 60 * 1000, KEY = "vgNotified";
+  let queue = Promise.resolve();   // one at a time, so a burst can't slip through
+  api.create = (...args) => {
+    const cb = typeof args[args.length - 1] === "function" ? args.pop() : null;
+    const opts = args[args.length - 1] || {};
+    const id = typeof args[0] === "string" ? args[0] : "";
+    const text = `${opts.title}|${opts.message}`;
+    const key = /(isn't|not) running|unreachable/i.test(text) ? "app-down" : text;
+    const result = queue.then(async () => {
+      const seen = (await chrome.storage.session.get(KEY).catch(() => ({})))[KEY] || {};
+      const now = Date.now();
+      if (now - (seen[key] || 0) < QUIET) return id;
+      for (const k of Object.keys(seen)) if (now - seen[k] >= QUIET) delete seen[k];
+      seen[key] = now;
+      await chrome.storage.session.set({ [KEY]: seen }).catch(() => {});
+      return new Promise((done) => real(...args, done));
     });
-  });
-  // v4.4: the click-required switch and the ignore list live in vgSettings too.
-  {
-    const cur = vgNormalize((await safeGet(VG_SETTINGS_KEY))[VG_SETTINGS_KEY]);
-    if (!changedSinceLoad) {   // B9: never paint a stale snapshot over a newer value
-      gestureCheckbox.checked = cur.interceptNeedsGesture;
-      ignoreInput.value = cur.interceptIgnore;
-    }
-  }
-  async function saveVg(patch) {
-    // Write path: a failed read must throw, not fall back to defaults and overwrite every setting.
-    const cur = vgNormalize((await chrome.storage.local.get(VG_SETTINGS_KEY))[VG_SETTINGS_KEY]);
-    await chrome.storage.local.set({ [VG_SETTINGS_KEY]: vgNormalize({ ...cur, ...patch }) });
-  }
-  gestureCheckbox.addEventListener("change", () => saveVg({ interceptNeedsGesture: gestureCheckbox.checked }));
-  ignoreInput.addEventListener("change", () => saveVg({ interceptIgnore: ignoreInput.value }));
-  // Keeping this page honest when the popup toggle flips a switch meanwhile is
-  // the onChanged listener registered at the top of this file (B9).
-
-  const blobHookCheckbox = document.getElementById("blobHookEnabled");
-  const { blobHookEnabled } = await safeGet("blobHookEnabled");
-  blobHookCheckbox.checked = blobHookEnabled !== false;
-  blobHookCheckbox.addEventListener("change", async () => {
-    await chrome.storage.local.set({ blobHookEnabled: blobHookCheckbox.checked });
-  });
-
-  document.getElementById("test").addEventListener("click", async () => {
-    statusEl.textContent = "Contacting app…";
-    statusEl.className = "";
-    try {
-      const ping = await fetch("http://127.0.0.1:5757/ping");
-      if (ping.status === 404) {
-        statusEl.textContent = "App reachable but outdated — update Video Grabber, then retry.";
-        statusEl.className = "bad";
-        return;
-      }
-      if (!ping.ok) throw new Error("no response");
-      const state = await ping.json().catch(() => ({}));
-      if (state.paired) {
-        if (!tokenInput.value.trim()) {
-          statusEl.textContent = "App is paired, but this extension has no token — copy it from the app's Tools menu.";
-          statusEl.className = "bad";
-          return;
-        }
-        statusEl.textContent = "App reachable ✓ — already paired this session.";
-        statusEl.className = "ok";
-        return;
-      }
-      const res = await fetch("http://127.0.0.1:5757/pair", { method: "POST" });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.token) {
-          await chrome.storage.local.set({ apiToken: data.token });
-          tokenInput.value = data.token;
-          statusEl.textContent = "Paired ✓";
-          statusEl.className = "ok";
-          return;
-        }
-      }
-      statusEl.textContent = "App reachable but pairing refused — restart the app to re-pair.";
-      statusEl.className = "bad";
-    } catch (e) {
-      statusEl.textContent = "App unreachable — is Video Grabber running?";
-      statusEl.className = "bad";
-    }
-  });
-
-  // v5: show the connection state as soon as the page opens (read-only:
-  // /ping never pairs, so this can't use up the once-per-session pairing).
-  try {
-    const ping = await fetch("http://127.0.0.1:5757/ping");
-    if (ping.ok) {
-      const state = await ping.json().catch(() => ({}));
-      const paired = state.paired || !!tokenInput.value.trim();
-      statusEl.textContent = paired
-        ? "App running" + (state.version ? ` (v${state.version})` : "") + (tokenInput.value.trim() ? " ✓" : " but this extension has no token. Press Test connection.")
-        : "App running, not paired yet. Press Test connection.";
-      statusEl.className = paired && tokenInput.value.trim() ? "ok" : "bad";
-    }
-  } catch (e) {
-    statusEl.textContent = "App not running. Launch Video Grabber, then press Test connection.";
-    statusEl.className = "bad";
-  }
-
-  document.getElementById("save").addEventListener("click", async () => {
-    const value = tokenInput.value.trim();
-    if (!value) {
-      statusEl.textContent = "Paste a token first.";
-      statusEl.className = "bad";
-      return;
-    }
-    await chrome.storage.local.set({ apiToken: value });
-    statusEl.textContent = "Saved ✓ — try downloading something.";
-    statusEl.className = "ok";
-  });
+    queue = result.catch(() => {});
+    if (cb) result.then(cb);
+    return result;
+  };
+  api.__vgGuarded = true;
 })();
 // Sweep (v4.5.1): a rejected storage read used to abort this whole async block at
 // the first await, leaving Save and Test dead. Reads now fall back to {} (and
@@ -36529,63 +38161,49 @@ async function safeGet(keys) {
     await chrome.storage.local.set({ blobHookEnabled: blobHookCheckbox.checked });
   });
 
-  document.getElementById("test").addEventListener("click", async () => {
-    statusEl.textContent = "Contacting app…";
-    statusEl.className = "";
-    try {
-      const ping = await fetch("http://127.0.0.1:5757/ping");
-      if (ping.status === 404) {
-        statusEl.textContent = "App reachable but outdated — update Video Grabber, then retry.";
-        statusEl.className = "bad";
-        return;
-      }
-      if (!ping.ok) throw new Error("no response");
-      const state = await ping.json().catch(() => ({}));
-      if (state.paired) {
-        if (!tokenInput.value.trim()) {
-          statusEl.textContent = "App is paired, but this extension has no token — copy it from the app's Tools menu.";
-          statusEl.className = "bad";
-          return;
-        }
-        statusEl.textContent = "App reachable ✓ — already paired this session.";
-        statusEl.className = "ok";
-        return;
-      }
-      const res = await fetch("http://127.0.0.1:5757/pair", { method: "POST" });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.token) {
-          await chrome.storage.local.set({ apiToken: data.token });
-          tokenInput.value = data.token;
-          statusEl.textContent = "Paired ✓";
-          statusEl.className = "ok";
-          return;
-        }
-      }
-      statusEl.textContent = "App reachable but pairing refused — restart the app to re-pair.";
-      statusEl.className = "bad";
-    } catch (e) {
-      statusEl.textContent = "App unreachable — is Video Grabber running?";
-      statusEl.className = "bad";
-    }
-  });
+  // Connection check. The token you actually have is tried first; pairing is
+  // only requested when it does not work.
+  const BASE = "http://127.0.0.1:5757";
+  const say = (text, cls) => { statusEl.textContent = text; statusEl.className = cls; };
+  const accepted = async (token) =>
+    !!token && (await fetch(`${BASE}/diskspace`, { headers: { "X-API-Token": token } })).ok;
 
-  // v5: show the connection state as soon as the page opens (read-only:
-  // /ping never pairs, so this can't use up the once-per-session pairing).
-  try {
-    const ping = await fetch("http://127.0.0.1:5757/ping");
-    if (ping.ok) {
-      const state = await ping.json().catch(() => ({}));
-      const paired = state.paired || !!tokenInput.value.trim();
-      statusEl.textContent = paired
-        ? "App running" + (state.version ? ` (v${state.version})` : "") + (tokenInput.value.trim() ? " ✓" : " but this extension has no token. Press Test connection.")
-        : "App running, not paired yet. Press Test connection.";
-      statusEl.className = paired && tokenInput.value.trim() ? "ok" : "bad";
+  async function check(mayPair) {
+    try {
+      const token = tokenInput.value.trim();
+      if (await accepted(token)) {
+        if (mayPair) await chrome.storage.local.set({ apiToken: token });
+        return say("Connected ✓", "ok");
+      }
+      if (!mayPair) {
+        const ping = await fetch(`${BASE}/ping`);
+        if (!ping.ok) throw new Error("no response");
+        return say(token ? "App running, but it rejects this token. Press Test connection."
+                         : "App running, not paired yet. Press Test connection.", "bad");
+      }
+      const res = await fetch(`${BASE}/pair`, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.token) {
+        tokenInput.value = data.token;
+        await chrome.storage.local.set({ apiToken: data.token });
+        return say("Paired ✓", "ok");
+      }
+      say((token ? "Token rejected. Copy it again from the app's Tools menu."
+                 : "Pairing refused. Copy the token from the app's Tools menu.")
+          + ` (${data.error || res.status})`, "bad");
+    } catch (e) {
+      say("App not running. Launch Video Grabber, then press Test connection.", "bad");
     }
-  } catch (e) {
-    statusEl.textContent = "App not running. Launch Video Grabber, then press Test connection.";
-    statusEl.className = "bad";
   }
+
+  const testBtn = document.getElementById("test");
+  testBtn.addEventListener("click", async () => {
+    testBtn.disabled = true;
+    say("Contacting app…", "");
+    await check(true);
+    testBtn.disabled = false;
+  });
+  check(false);
 
   document.getElementById("save").addEventListener("click", async () => {
     const value = tokenInput.value.trim();
@@ -37245,6 +38863,9 @@ async function refreshRecent() {
     jobs.sort((a, b) => (b.created_ts || 0) - (a.created_ts || 0));
     const recent = jobs.filter((j) => j.status !== "skipped").slice(0, 5);
     if (!recent.length) { box.style.display = "none"; return; }
+    const sig = JSON.stringify(recent.map((j) => [j._id, j.status, j.size_done, j.size_total, j.speed, j.filename, j.error, j.fail_code]));
+    if (sig === list.dataset.sig) { box.style.display = "block"; return; }
+    list.dataset.sig = sig;
     list.textContent = "";
     for (const j of recent) {
       const pct = j.size_total ? Math.min(100, Math.round(100 * (j.size_done || 0) / j.size_total))
@@ -37285,11 +38906,15 @@ async function refreshRecent() {
           [/429|rate.?limit|too many/i, "Site is rate limiting. Retry later", false],
           [/disk|no space/i, "Disk is full", false],
           [/timed? ?out|connection|network|resolve|reset/i, "Network problem", false]].find(([re]) => re.test(raw));
-        why.textContent = known ? known[1] : raw.slice(0, 140) || "No reason recorded";
+        const CODES = { login: "Login or fresh link needed", bot_check: "Site wants you to sign in",
+          gone: "Link expired or file removed", region: "Blocked in your region", rate_limit: "Site is rate limiting. Retry later",
+          disk_full: "Disk is full", unsupported: "Site not supported", damaged: "File arrived damaged",
+          server: "The site had an error. Retry later", network: "Network problem" };
+        why.textContent = known ? known[1] : raw.slice(0, 140) || CODES[j.fail_code] || "No reason recorded";
         why.title = j.error || "";
         row.appendChild(why);
         const page = j.page_url || j.referer;
-        if (known?.[2] && /^https?:/i.test(page || "")) {
+        if ((known?.[2] || ["login", "bot_check", "gone"].includes(j.fail_code)) && /^https?:/i.test(page || "")) {
           const open = document.createElement("button");
           open.type = "button"; open.textContent = "Open source page";
           open.addEventListener("click", () => chrome.tabs.create({ url: page }));
@@ -40198,7 +41823,8 @@ function vgNormalize(raw) {
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   }
-}/* panel.css: shared by popup.html and sidepanel.html (new views, nav, a11y). */
+}
+/* panel.css: shared by popup.html and sidepanel.html (new views, nav, a11y). */
 :root { --dim: #7d7d89; }
 html.side body { width: auto; min-height: 100vh; }
 html:not(.side) body { min-height: 420px; }
@@ -40284,5 +41910,7 @@ body.vgskin::after { content: ""; position: absolute; top: 8px; right: 14px; wid
 
 html { min-height: 100%; background-repeat: no-repeat; background-color: var(--sh-bottom, #1c1d20); }
 #vgnav button { border-radius: 9px; }
+ 
+=== END OF BUNDLE ===
  
 === END OF BUNDLE === 

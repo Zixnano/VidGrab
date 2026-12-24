@@ -11,6 +11,7 @@ import settings
 from settings import (STATE, category_for, safe_filename, guess_filename, detect_type,
                       guess_ext_from_head, stat_for, is_junk_stem, clean_title,
                       generated_name, source_site_for)
+from failures import failure_code
 from logging_setup import log
 import vg_db
 
@@ -98,7 +99,11 @@ _ARCHIVE_SWEEP_SECS = 600     # how often old failures are archived while runnin
 
 def _persistable(j):
     """Plain (non-Event) view of a job: what is written to the database."""
-    return {k: v for k, v in list(j.items()) if k not in _NOT_PERSISTED}
+    snap = {k: v for k, v in list(j.items()) if k not in _NOT_PERSISTED}
+    if snap.get("status") == "error" and j.get("error"):
+        # v14: keep the reason (a short code, never the raw text).
+        snap["fail_code"] = failure_code(j["error"], j.get("error_kind"))
+    return snap
 
 
 def _flush_now():
@@ -730,8 +735,10 @@ def transition(j, event):
     j["status"] = nxt.value
     if ev is JobEvent.FAIL:
         j["failed_ts"] = time.time()   # lets the GUI hide old failures
+        j.pop("fail_code", None)       # belongs to an earlier failure
     elif ev is JobEvent.RESUME:
         j["failed_ts"] = None
+        j.pop("fail_code", None)
         # v13: a failed row that is retried leaves the archive.
         j["archived"] = False
         j["archived_ts"] = None

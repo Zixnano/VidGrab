@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 from gui_detail import VIDEO_EXT
 
 import gui_palette
+from failures import failure_label, source_action
 from gui_common import _eta_seconds, _fmt_duration, _path_for, _retry_text, fmt_bytes, fmt_ts
 
 
@@ -755,6 +756,10 @@ def _detail_info(j):
     if retry:
         note.append(f"Auto-retry: {retry}")
         note_color = gui_palette.WARN
+    why = failure_label(j)
+    if why:
+        note.append(why)
+        note_color = gui_palette.DANGER
     if j.get("error"):
         note.append(str(j["error"])[:300])
         note_color = gui_palette.DANGER
@@ -796,6 +801,8 @@ def _detail_info(j):
         "can_resume": status in ("paused", "stopped", "error"),
         "can_stop": status in ("downloading", "paused", "queued"),
         "done": status == "done",
+        "source_action": source_action(j),
+        "retry": status == "error",
         "path": str(path) if path else "",
         "path_exists": bool(status == "done" and path and path.exists()),
         "is_video": ext in VIDEO_EXT, "thumb_label": ext.lstrip(".").upper() or "FILE",

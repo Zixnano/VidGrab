@@ -3,7 +3,6 @@ import json, re, shutil, threading, time
 from pathlib import Path
 from urllib.parse import urlparse
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QInputDialog, QMessageBox
 import settings
 from gui_common import _path_for
 from jobs import JOBS, save_jobs_snapshot
@@ -25,6 +24,12 @@ def site_of(job):
     host = urlparse(job.get("page_url") or job.get("referer") or job.get("url") or "").netloc.lower()
     return host.removeprefix("www.")
 
+def videos_url(url):
+    """A bare YouTube channel link lists its tabs, so point it at the videos."""
+    if re.match(r"https?://(www\.|m\.)?youtube\.com/(@[^/?#]+|(channel|c|user)/[^/?#]+)/?$", url):
+        return url.rstrip("/") + "/videos"
+    return url
+
 class Auto:
     def __init__(self, win):
         self.win, self.found, self.busy = win, [], False
@@ -44,14 +49,17 @@ class Auto:
                 self.apply(job)
             except OSError as e:
                 log(f"rule failed for {jid}: {e}")
-        if fresh:
+        stale = self.done - set(JOBS) if JOBS else set()
+        self.done -= stale
+        if fresh or stale:
             _save("rules_done.json", sorted(self.done))
-        while self.found:
-            url = self.found.pop(0)
+        for url in list(self.found):
             try:
                 self.win.api.add(url)
+                self.found.remove(url)
             except Exception as e:
-                log(f"subscription add failed: {e}")
+                log(f"subscription add failed, will retry: {e}")
+                break
         due = [u for u, s in self.subs.items() if time.time() - s.get("last", 0) > 6 * 3600]
         if due and not self.busy:
             self.busy = True
@@ -81,16 +89,16 @@ class Auto:
             for url in urls:
                 try:
                     with yt_dlp.YoutubeDL({"extract_flat": True, "playlistend": 5, "quiet": True}) as y:
-                        entries = y.extract_info(url, download=False).get("entries") or []
+                        entries = y.extract_info(videos_url(url), download=False).get("entries") or []
                     links = [e.get("url") or e.get("webpage_url") for e in entries if e]
                     links = [x for x in links if x]
                     sub = self.subs.get(url)
                     if sub is None:
                         continue
-                    if sub["last"]:       # the first check only remembers what is already there
+                    if sub.get("ready") or sub["seen"]:   # the first good check only remembers
                         self.found += [x for x in links if x not in sub["seen"]]
                     sub["seen"] = (links + [x for x in sub["seen"] if x not in links])[:200]
-                    sub["last"] = time.time()
+                    sub["last"], sub["ready"] = time.time(), True
                 except Exception as e:
                     log(f"subscription check failed for {url}: {e}")
                     if url in self.subs:
@@ -99,33 +107,10 @@ class Auto:
         finally:
             self.busy = False
 
-    def ask(self, title, label, text=""):
-        value, ok = QInputDialog.getText(self.win, title, label, text=text)
-        return value.strip() if ok else None
-
     def edit_rule(self):
-        site = self.ask("Site rule", "Site (like youtube.com). Current: " + (", ".join(self.rules) or "none"))
-        if not site:
-            return
-        old = self.rules.get(site, {})
-        name = self.ask("Site rule", "File name. Use {name} {site} {date}. Blank keeps it:", old.get("name", ""))
-        if name is None:
-            return
-        move = self.ask("Site rule", "Move finished files to folder (blank = stay):", old.get("move", ""))
-        if move is None:
-            return
-        if name or move:
-            self.rules[site] = {"name": name, "move": move}
-        else:
-            self.rules.pop(site, None)
-        _save("rules_extra.json", self.rules)
+        import gui_manage
+        gui_manage.show_rules(self.win, self, _save)
 
     def edit_subs(self):
-        url = self.ask("Subscriptions", "Channel or playlist URL. Enter one again to remove it.\n"
-                       + ("\n".join(self.subs) or "No subscriptions yet."))
-        if not url:
-            return
-        if self.subs.pop(url, None) is None:
-            self.subs[url] = {"seen": [], "last": 0}
-            QMessageBox.information(self.win, "Subscribed", "Videos posted from now on will download. Checked every 6 hours.")
-        _save("subscriptions.json", self.subs)
+        import gui_manage
+        gui_manage.show_subs(self.win, self, _save)

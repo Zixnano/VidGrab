@@ -31,6 +31,7 @@ from jobs import (start_order_key, JOBS, new_job, save_jobs_snapshot, _fire_new_
                   transition, JobEvent, JobPhase, set_phase, resolve_playlist_dir,
                   repair_status)
 from logging_setup import log, LOG_QUEUE
+from slow_guard import guard_for
 import vg_db
 
 
@@ -381,6 +382,40 @@ try:
 except Exception as _enh_exc:
     _maybe_enhance_audio = None
     log(f"enhance module not loaded: {_enh_exc}")
+
+
+def file_into_category(job, path):
+    """A download filed under "Other" whose real type is now known moves to
+    that category's folder. Leaves the file where it is if anything is off.
+    Returns the (possibly new) path."""
+    path = Path(path)
+    if job.get("category") != "Other" or job.get("download_playlist"):
+        return path
+    cat = category_for(path.name)
+    if cat == "Other" or not path.is_file():
+        return path
+    old_name = job.get("filename")
+    try:
+        job["filename"] = path.name
+        # Only move files that sit where "Other" put them.
+        if _dest_for(job).parent != path.parent:
+            job["filename"] = old_name
+            return path
+        job["category"] = cat
+        target = _dest_for(job)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            target = _unique_path(target)
+        shutil.move(str(path), str(target))
+    except Exception as e:
+        job["category"] = "Other"
+        job["filename"] = old_name
+        log(f"category: could not move {path.name} to {cat}: {e}")
+        return path
+    job["filename"] = target.name
+    job["dest"] = str(target)
+    log(f"category: {target.name} moved from Other to {cat}")
+    return target
 
 
 def maybe_convert_target(job, dest):
@@ -925,7 +960,8 @@ def _open_segment(job, url, idx, h, cancel, sess=None):
             time.sleep(0.25)
 
 
-def _download_segment(job, url, idx, start, end, headers, part_path, cancel=None):
+def _download_segment(job, url, idx, start, end, headers, part_path, cancel=None,
+                      guard=None):
     h = dict(headers)
     h["Range"] = f"bytes={start}-{end}"
     # One session per segment thread (sessions are not shared across
@@ -999,6 +1035,14 @@ def _download_segment(job, url, idx, start, end, headers, part_path, cancel=None
                                 job["size_done"] += pending
                             pending = 0
                             last_flush = now
+                            if guard is not None:
+                                with _segment_lock:
+                                    slow = guard.too_slow(job["size_done"])
+                                if slow:
+                                    job["error"] = guard.message()
+                                    if cancel is not None:
+                                        cancel.set()
+                                    return
             finally:
                 if pending:
                     with _segment_lock:
@@ -1044,13 +1088,15 @@ def run_generic_segmented(job_id, probe=None):
     job["size_total"] = total
     job["size_done"] = 0
     transition(job, JobEvent.START)
+    guard = guard_for(STATE, effective_speed_limit_kbps())
+    guard.too_slow(0)   # start the window before the first chunk
     for i in range(SEGMENT_COUNT):
         start = i * seg_size
         end = total - 1 if i == SEGMENT_COUNT - 1 else start + seg_size - 1
         part = dest.with_suffix(dest.suffix + f".part{i}")
         parts.append(part)
         t = threading.Thread(target=_download_segment,
-                             args=(job, job["url"], i, start, end, headers, part, cancel),
+                             args=(job, job["url"], i, start, end, headers, part, cancel, guard),
                              daemon=True)
         threads.append(t)
         t.start()
@@ -1187,6 +1233,7 @@ def _finalize_single(job_id, job, part, dest):
         job["error"] = f"size mismatch: {actual}/{job['size_total']}"
     dest = fix_unknown_extension(job, dest)
     dest = maybe_convert_target(job, dest)
+    dest = file_into_category(job, dest)
     if not _try_transition(job, JobEvent.COMPLETE):
         # Paused/stopped while converting: not done, so no completion side effects.
         return
@@ -1389,6 +1436,8 @@ def _run_generic_single(job_id):
             mode = "ab" if existing else "wb"
             last_report = time.time()
             last_bytes = existing
+            guard = guard_for(STATE, effective_speed_limit_kbps())
+            guard.too_slow(existing)   # start the window before the first chunk
             with open(part, mode) as f:
                 for chunk in r.iter_content(chunk_size=65536):
                     if job["stop_evt"].is_set():
@@ -1409,6 +1458,8 @@ def _run_generic_single(job_id):
                         rate = (job["size_done"] - last_bytes) / (now - last_report)
                         job["speed"] = f"{rate/1024:.0f} KB/s"
                         last_report, last_bytes = now, job["size_done"]
+                        if guard.too_slow(job["size_done"]):
+                            raise RuntimeError(guard.message())
             # Short body: this size came from the SAME GET (not a HEAD probe), so
             # fewer bytes than Content-Length is a truncated download. Fail it
             # (the .part stays, so Resume continues) instead of marking it done.
@@ -1458,12 +1509,14 @@ def run_ytdlp(job_id):
     dest = _job_dest(job)
 
     _last_ui = [0.0]
+    guard = guard_for(STATE, effective_speed_limit_kbps())
 
     def progress_cb(d):
         while job["pause_evt"].is_set():
             transition(job, JobEvent.PAUSE)
             if job["stop_evt"].is_set():
                 raise DownloadCancelled()
+            guard.reset()   # paused time does not count as slow
             time.sleep(0.5)
         if job["stop_evt"].is_set():
             raise DownloadCancelled()
@@ -1479,6 +1532,8 @@ def run_ytdlp(job_id):
             job["size_total"] = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             job["size_done"] = d.get("downloaded_bytes", 0)
             job["speed"] = f"{(d.get('speed') or 0)/1024:.0f} KB/s"
+            if guard.too_slow(job["size_done"]):
+                raise RuntimeError(guard.message())
         elif d["status"] == "finished":
             job["speed"] = ""
 
@@ -1563,6 +1618,7 @@ def run_ytdlp(job_id):
         # maybe_convert_target falls back to auto-mp4 when the job has no
         # explicit target, and honors target_format even when auto_mp4 is off.
         real = maybe_convert_target(job, real)
+        real = file_into_category(job, real)
         job["dest"] = str(real)
         job["filename"] = real.name
         job["size_total"] = job["size_done"] = real.stat().st_size

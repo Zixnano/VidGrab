@@ -201,6 +201,9 @@ async function refreshRecent() {
     jobs.sort((a, b) => (b.created_ts || 0) - (a.created_ts || 0));
     const recent = jobs.filter((j) => j.status !== "skipped").slice(0, 5);
     if (!recent.length) { box.style.display = "none"; return; }
+    const sig = JSON.stringify(recent.map((j) => [j._id, j.status, j.size_done, j.size_total, j.speed, j.filename, j.error, j.fail_code]));
+    if (sig === list.dataset.sig) { box.style.display = "block"; return; }
+    list.dataset.sig = sig;
     list.textContent = "";
     for (const j of recent) {
       const pct = j.size_total ? Math.min(100, Math.round(100 * (j.size_done || 0) / j.size_total))
@@ -241,11 +244,15 @@ async function refreshRecent() {
           [/429|rate.?limit|too many/i, "Site is rate limiting. Retry later", false],
           [/disk|no space/i, "Disk is full", false],
           [/timed? ?out|connection|network|resolve|reset/i, "Network problem", false]].find(([re]) => re.test(raw));
-        why.textContent = known ? known[1] : raw.slice(0, 140) || "No reason recorded";
+        const CODES = { login: "Login or fresh link needed", bot_check: "Site wants you to sign in",
+          gone: "Link expired or file removed", region: "Blocked in your region", rate_limit: "Site is rate limiting. Retry later",
+          disk_full: "Disk is full", unsupported: "Site not supported", damaged: "File arrived damaged",
+          server: "The site had an error. Retry later", network: "Network problem" };
+        why.textContent = known ? known[1] : raw.slice(0, 140) || CODES[j.fail_code] || "No reason recorded";
         why.title = j.error || "";
         row.appendChild(why);
         const page = j.page_url || j.referer;
-        if (known?.[2] && /^https?:/i.test(page || "")) {
+        if ((known?.[2] || ["login", "bot_check", "gone"].includes(j.fail_code)) && /^https?:/i.test(page || "")) {
           const open = document.createElement("button");
           open.type = "button"; open.textContent = "Open source page";
           open.addEventListener("click", () => chrome.tabs.create({ url: page }));

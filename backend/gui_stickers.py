@@ -55,6 +55,8 @@ class StickerLayer(QWidget):
             self.items = json.loads((_dir() / "layout.json").read_text("utf-8"))
         except (OSError, ValueError):
             pass
+        self.items = [i for i in (self.items if isinstance(self.items, list) else []) if isinstance(i, dict)
+                      and isinstance(i.get("file"), str) and all(isinstance(i.get(k), (int, float)) for k in ("x", "y", "size"))]
         shell.installEventFilter(self)
         self.sync()
 

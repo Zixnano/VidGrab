@@ -280,6 +280,7 @@ class DetailPane(QFrame):
     open_clicked = Signal()
     folder_clicked = Signal()
     copy_clicked = Signal()
+    source_clicked = Signal(str)      # v14: page to open for a failed job
     tabs_toggled = Signal(bool)
 
     def __init__(self, parent=None, tabs_open=False):
@@ -344,7 +345,12 @@ class DetailPane(QFrame):
         self.b_stop.clicked.connect(self.stop_clicked)
         self.b_open.clicked.connect(self.open_clicked)
         self.b_folder.clicked.connect(self.folder_clicked)
-        for b in (self.b_pause, self.b_resume, self.b_stop, self.b_open, self.b_folder):
+        self._source_url = ""
+        self.b_source = QPushButton("Open source page")
+        self.b_source.clicked.connect(lambda: self.source_clicked.emit(self._source_url))
+        self.b_source.setVisible(False)
+        for b in (self.b_pause, self.b_resume, self.b_stop, self.b_open, self.b_folder,
+                  self.b_source):
             btns.addWidget(b)
         btns.addStretch(1)
         self.toggle = QToolButton()
@@ -422,6 +428,12 @@ class DetailPane(QFrame):
         self.b_pause.setVisible(bool(pausable))
         self.b_resume.setVisible(bool(resumable) and not pausable)
         self.b_stop.setVisible(bool(info.get("can_stop")))
+        self.b_resume.setText("Retry" if info.get("retry") else "Resume")
+        action = info.get("source_action")
+        self._source_url = action[1] if action else ""
+        if action:
+            self.b_source.setText(action[0])
+        self.b_source.setVisible(bool(action))
         self.b_open.setVisible(bool(info.get("done")))
         self.thumb.set_content(info.get("thumb_label", ""), bool(info.get("is_video")),
                                bool(info.get("done")))
