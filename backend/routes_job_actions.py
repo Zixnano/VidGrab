@@ -13,6 +13,7 @@ from downloader import _CREATE_NO_WINDOW, _WORKERS
 from engines import clear_youtube_cooldown, find_ffmpeg_dir
 from jobs import JobEvent, JobPhase, JOBS, reorder_job, repair_status, save_jobs_snapshot, set_phase, transition, set_archived
 from logging_setup import log
+from recycle import send_to_recycle_bin
 from settings import _dest_for, _unique_path, stat_for
 from api import _safe_in_roots, cleanup_partial_files
 
@@ -185,7 +186,7 @@ def delete_job_and_file(job_id):
     removed = []
     for t in targets:
         try:
-            os.remove(t)
+            send_to_recycle_bin(t)
             removed.append(str(t))
         except PermissionError:
             return jsonify({"error": f"{t.name} is in use by another program. Close it and try again."}), 409

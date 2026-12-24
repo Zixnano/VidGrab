@@ -3,7 +3,7 @@
 Status as of 2026-12-23, from a code search (not a live run).
 [x] done, [~] partly, [ ] not started.
 
-**You are here: v13 is done, v14 is in progress.**
+**You are here: v14 is done, v15 is in progress.**
 
 ## v13: The Database (done)
 - [x] Migrate jobs.json to SQLite (WAL)
@@ -13,31 +13,31 @@ Status as of 2026-12-23, from a code search (not a live run).
 - [x] Paged loading, 100 rows at a time
 - [x] FTS5 search over filenames, URLs and metadata
 
-## v14: The Truth (current)
-- [~] Structured error taxonomy with buttons (errors are classified; popup has Retry; no Sign In action)
-- [~] Friendly failure reason in the row (popup shows plain labels; the app window does not yet)
-- [~] "Other" category: magic-byte sniffing (fixes extensions on finished files)
-- [ ] Multi-selection panel: total size, status breakdown, batch actions
-- [~] Dead settings: `prefer_source_quality` is saved but nothing reads it; `double_click` is wired; the other four not rechecked
-- [~] "Copy Diagnostics" (exists in Recovery only, not the main app)
+## v14: The Truth (done)
+- [x] Structured error taxonomy with buttons (Retry, Sign in on site, Open source page)
+- [x] Friendly failure reason in the row (popup and app window)
+- [x] "Other" category: magic-byte sniffing, then the file moves to its real category
+- [x] Multi-selection panel: total size, status breakdown, batch actions
+- [x] Dead settings: clipboard monitor and minimum speed work; unused quality and subtitle controls removed
+- [x] "Copy Diagnostics" (Tools > App, and Recovery)
 
 ## v15: The Library
-- [ ] Date and Site filters
-- [ ] Grid view with thumbnails (extension has row thumbnails only)
-- [ ] Delete to Recycle Bin
-- [ ] Rules UI: per-site naming and post-download actions
-- [~] Scheduler (extension can schedule sends; the app does not hold jobs for off-peak)
-- [~] Subscriptions (extension has a watch list; no channel auto-download)
+- [x] Date and Site filters
+- [x] Grid view with thumbnails (app, Ctrl+G; covers loaded rows)
+- [x] Delete to Recycle Bin
+- [x] Rules: per-site naming and move-to-folder (app, Rules button)
+- [x] Scheduler: hold jobs until off-peak hours (app must be running)
+- [x] Subscriptions: new videos from a channel or playlist (app must be running)
 
-## v16: The Vault (not started)
-- [ ] Provenance: SHA-256, source URL, uploader, title, thumbnail, date
-- [ ] Optional .vgmeta.json sidecar
-- [ ] User notes and tags
-- [ ] Archive health: hashing, relink, missing files, source gone
-- [ ] Linked edits
-- [ ] Self-healing: re-fetch, quality upgrades, duplicates
-- [ ] Semantic layer: Whisper, scene detection, smart collections
-- [ ] Full vault export/import
+## v16: The Vault (built, needs a live test)
+- [x] Provenance: SHA-256, source URL, title, uploader, date, video thumbnail
+- [x] Optional .vgmeta.json sidecar
+- [x] User notes and tags
+- [x] Archive health: hashing, missing files, relink by hash (source-gone check on demand)
+- [x] Linked edits: mark a file as an edit of an original
+- [x] Self-healing: re-download, duplicates, quality upgrades
+- [x] Semantic layer: smart collections, scene list, transcripts (needs Whisper installed)
+- [x] Vault export/import (records and media, both directions)
 
 ## v17+: Distribution and future
 - [~] Accessibility pass (some labels and keyboard support in the extension)

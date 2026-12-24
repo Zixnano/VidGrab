@@ -84,3 +84,5 @@ body.vgskin::after { content: ""; position: absolute; top: 8px; right: 14px; wid
 
 html { min-height: 100%; background-repeat: no-repeat; background-color: var(--sh-bottom, #1c1d20); }
 #vgnav button { border-radius: 9px; }
+ 
+=== END OF BUNDLE ===

@@ -905,3 +905,45 @@ def test_search_finds_non_ascii_names(client, auth):
     assert _search(client, auth, "caf") == {jid}
     assert _search(client, auth, "cafe") == {jid}          # diacritics folded
     assert _search(client, auth, "%E4%B8%AD%E6%96%87%E8%A7%86%E9%A2%91") == {jid}
+
+
+def test_failure_reason_survives_a_restart_without_the_raw_error():
+    jid = _mk("f.mp4")
+    jobs_mod.transition(api.JOBS[jid], jobs_mod.JobEvent.START)
+    jobs_mod.transition(api.JOBS[jid], jobs_mod.JobEvent.FAIL)
+    api.JOBS[jid]["error"] = "HTTP 404 https://example.com/f?sig=secret"
+    _restart()
+    assert api.JOBS[jid]["fail_code"] == "gone"
+    assert not api.JOBS[jid].get("error")
+    jobs_mod.transition(api.JOBS[jid], jobs_mod.JobEvent.RESUME)
+    assert "fail_code" not in api.JOBS[jid]
+
+
+def test_sniffed_other_download_moves_to_its_category(tmp_path, monkeypatch):
+    import downloader
+    monkeypatch.setitem(settings.STATE, "output_dir", str(tmp_path))
+    monkeypatch.setitem(settings.STATE, "per_category_dirs", {})
+    src = tmp_path / "Other" / "clip.mp4"
+    src.parent.mkdir()
+    src.write_bytes(b"x")
+    job = {"category": "Other", "filename": "clip.mp4"}
+    out = downloader.file_into_category(job, src)
+    assert job["category"] != "Other"
+    assert out == tmp_path / job["category"] / "clip.mp4" and out.is_file()
+    assert not src.exists()
+
+
+def test_sites_route_and_delete_file_uses_the_recycle_bin(client, auth, tmp_path, monkeypatch):
+    import routes_job_actions
+    jid = _mk("r.mp4", url="https://site.example/r.mp4")
+    assert "site.example" in client.get("/sites", headers=auth).get_json()["sites"]
+    sent = []
+    monkeypatch.setattr(routes_job_actions, "send_to_recycle_bin", sent.append)
+    monkeypatch.setattr(api, "_allowed_roots", lambda: [tmp_path.resolve()])
+    monkeypatch.setitem(settings.STATE, "output_dir", str(tmp_path))
+    monkeypatch.setitem(settings.STATE, "per_category_dirs", {})
+    dest = settings._dest_for(api.JOBS[jid])
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(b"x")
+    assert client.post(f"/delete-file/{jid}", headers=auth).status_code == 200
+    assert sent == [dest.resolve()]

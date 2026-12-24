@@ -37,9 +37,13 @@ class ApiClient:
     def reload_token(self):
         self.token = load_token()
 
-    def jobs(self):
-        data = self._req("GET", "/jobs") or {}
+    def jobs(self, everything=False):
+        # The route returns the newest 100 rows unless limit=0 is asked for.
+        data = self._req("GET", "/jobs?limit=0" if everything else "/jobs") or {}
         return list(data.values())
+
+    def sites(self):
+        return (self._req("GET", "/sites") or {}).get("sites", [])
 
     def add(self, url, filename=None, category=None, description=None,
             format_id=None, target_format=None, resolution=None, multi=False,

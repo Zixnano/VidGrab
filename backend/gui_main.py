@@ -20,9 +20,10 @@ import time
 from collections import deque
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QIcon
+from PySide6.QtCore import QByteArray, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon
 from PySide6.QtWidgets import (
+    QComboBox,
     QAbstractItemView, QApplication, QDialog, QFrame, QGraphicsDropShadowEffect, QHBoxLayout,
     QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton,
     QSizePolicy, QSplitter, QStatusBar, QSystemTrayIcon, QTableWidget, QVBoxLayout, QWidget,
@@ -49,6 +50,11 @@ from gui_table import (
     DownloadTable, ProgressDelegate,
 )
 from gui_models import DownloadModel
+from gui_selection import ACTIONS, SelectionPane
+from failures import source_action
+from link_watch import downloadable_link
+from list_filters import DATE_CHOICES, filter_rows
+from diagnostics import build_report
 from gui_add_dialog import AddDownloadDialog
 from gui_playlist_picker import PlaylistPickerDialog
 from gui_settings_dialog import _COMPONENT_WORKERS, BandwidthProfilesDialog, SettingsDialog
@@ -303,6 +309,32 @@ def _win_select_in_explorer(path):
         subprocess.Popen(f'explorer /select,"{path}"')
     finally:
         ole32.CoUninitialize()
+
+
+class _SiteBox(QComboBox):
+    """Site filter. The list is re-read each time it is opened."""
+
+    def __init__(self, fetch_sites):
+        super().__init__()
+        self._fetch_sites = fetch_sites
+        self.addItem("All sites", "")
+        self.setMinimumWidth(130)
+
+    def showPopup(self):
+        try:
+            sites = self._fetch_sites()
+        except Exception:
+            sites = None          # keep the old list when the backend is busy
+        if sites is not None:
+            chosen = self.currentData()
+            self.blockSignals(True)
+            self.clear()
+            self.addItem("All sites", "")
+            for s in sorted(set(sites) | ({chosen} if chosen else set())):
+                self.addItem(s, s)
+            self.setCurrentIndex(max(0, self.findData(chosen)))
+            self.blockSignals(False)
+        super().showPopup()
 
 
 class MainWindow(QMainWindow):
@@ -762,6 +794,15 @@ class MainWindow(QMainWindow):
         self._search_timer.setInterval(120)
         self._search_timer.timeout.connect(lambda: self.apply_filter(self.search.text()))
         self.search.textChanged.connect(lambda _t: self._search_timer.start())
+        # Search looks at the whole history, so fetch it as soon as typing starts.
+        self.search.textChanged.connect(lambda _t: self.refresh())
+        self.site_box = _SiteBox(lambda: self.api.sites())
+        self.date_box = QComboBox()
+        for label, days in DATE_CHOICES:
+            self.date_box.addItem(label, days)
+        for box in (self.site_box, self.date_box):
+            box.currentIndexChanged.connect(self._on_list_filter)
+            tl.addWidget(box)
         tl.addWidget(self.search)
         root_layout.addWidget(toolbar)
         body = QWidget()
@@ -849,6 +890,12 @@ class MainWindow(QMainWindow):
         self.detail_pane.open_clicked.connect(lambda: self._open_selected(folder=False))
         self.detail_pane.folder_clicked.connect(lambda: self._open_selected(folder="select"))
         self.detail_pane.copy_clicked.connect(self._copy_selected_url)
+        self.detail_pane.source_clicked.connect(self._open_source_page)
+        self.selection_pane = SelectionPane()
+        self.selection_pane.setVisible(False)
+        self.selection_pane.action_clicked.connect(self._batch_action)
+        self.selection_pane.copy_clicked.connect(self._copy_selected_links)
+        self.selection_pane.remove_clicked.connect(self.remove_selected)
         self.detail_pane.tabs_toggled.connect(lambda on: _write_gui_state({"detail_tabs_open": bool(on)}))
         self._thumbs = ThumbLoader(gui_common.HOME / "thumbs", self)
         self._thumbs.ready.connect(self._on_thumb_ready, Qt.QueuedConnection)
@@ -861,6 +908,7 @@ class MainWindow(QMainWindow):
         _bl.setSpacing(8)
         _bl.addWidget(self.details)
         _bl.addWidget(self.detail_pane, 1)
+        _bl.addWidget(self.selection_pane, 1)
         self.split.addWidget(self._bottom)
         self.split.setStretchFactor(0, 1)
         self.split.setStretchFactor(1, 0)
@@ -875,6 +923,8 @@ class MainWindow(QMainWindow):
         self.table.selectionModel().selectionChanged.connect(
             lambda *_: None if self.table.live_selecting else self._update_details())
         self.table.boxFinished.connect(self._update_details)
+        self._clip_last = ""
+        QApplication.clipboard().dataChanged.connect(self._on_clipboard_changed)
         from PySide6.QtGui import QShortcut, QKeySequence
         for seq, act in (("Alt+Up", "up"), ("Alt+Down", "down")):
             sc = QShortcut(QKeySequence(seq), self.table)
@@ -951,6 +1001,7 @@ class MainWindow(QMainWindow):
         tm = t.addMenu("App")
         a = QAction("Toggle handheld shell", self); a.setShortcut("Ctrl+Shift+S"); a.triggered.connect(self.toggle_shell); tm.addAction(a)
         a = QAction("What's New\u2026", self); a.triggered.connect(self.show_whats_new); tm.addAction(a)
+        a = QAction("Copy diagnostics", self); a.triggered.connect(self.copy_diagnostics); tm.addAction(a)
         a = QAction("About Video Grabber…", self); a.triggered.connect(self.show_about); tm.addAction(a)
         a = QAction("Restart in Recovery Mode…", self); a.triggered.connect(self._restart_in_recovery); tm.addAction(a)
 
@@ -1217,7 +1268,8 @@ class MainWindow(QMainWindow):
         detail pane is showing; restore the saved divider position when it
         first appears."""
         show = (self.details.isVisibleTo(self._bottom)
-                or self.detail_pane.isVisibleTo(self._bottom))
+                or self.detail_pane.isVisibleTo(self._bottom)
+                or self.selection_pane.isVisibleTo(self._bottom))
         self._bottom.setVisible(show)
         if show and not self._bottom_shown:
             self._bottom_shown = True
@@ -1263,6 +1315,8 @@ class MainWindow(QMainWindow):
             rows = self._selected_rows()
         except Exception:
             rows = []
+        if len(rows) < 2:
+            self.selection_pane.setVisible(False)
         if not rows:
             self.details.setVisible(False)
             self.detail_pane.setVisible(False)
@@ -1270,7 +1324,9 @@ class MainWindow(QMainWindow):
         if len(rows) > 1:
             self.detail_pane.setVisible(False)
             self.details.setText(f"{len(rows)} downloads selected")
-            self.details.setVisible(True)
+            self.details.setVisible(False)
+            self.selection_pane.set_rows(rows)
+            self.selection_pane.setVisible(True)
             return
         j = rows[0]
         self.details.setVisible(False)
@@ -1289,6 +1345,55 @@ class MainWindow(QMainWindow):
     def _push_job_log(self, job_id):
         pat = re.compile(rf"\bjob\s+{re.escape(str(job_id))}\b", re.I)
         self.detail_pane.set_log_lines([ln for ln in self._log_lines if pat.search(ln)][-100:])
+
+    def _batch_action(self, action):
+        """Resume / Pause / Stop on the selected rows it applies to."""
+        failed = []
+        for j in self._selected_rows():
+            if j.get("status") in ACTIONS[action]:
+                try:
+                    getattr(self.api, action)(j["id"])
+                except Exception as e:
+                    failed.append(f"{j.get('filename')}: {e}")
+        if failed:
+            QMessageBox.warning(self, "Error", "\n".join(failed[:8]))
+        self.refresh()
+
+    def _copy_selected_links(self):
+        urls = [str(j.get("url")) for j in self._selected_rows() if j.get("url")]
+        if urls:
+            # Qt marks the clipboard as ours, so the link monitor ignores it.
+            QApplication.clipboard().setText("\n".join(urls))
+
+    def _open_source_page(self, url):
+        if str(url).lower().startswith(("http://", "https://")):
+            QDesktopServices.openUrl(QUrl(url))
+
+    def _on_clipboard_changed(self):
+        """Monitor clipboard setting: offer the Add dialog for a copied link."""
+        board = QApplication.clipboard()
+        if board.ownsClipboard() or not gui_common.load_settings().get("clipboard_monitor"):
+            return
+        url = downloadable_link(board.text())
+        if not url:
+            self._clip_last = ""
+            return
+        # Windows can signal one copy twice; never stack dialogs.
+        if url == self._clip_last or QApplication.activeModalWidget() is not None:
+            return
+        self._clip_last = url
+        self._on_show_dialog({"url": url})
+
+    def copy_diagnostics(self):
+        try:
+            import ytdlp_update
+            ytv = ytdlp_update.active_version()
+        except Exception:
+            ytv = ""
+        text = build_report(DISPLAY_VERSION, ytv, gui_common.load_settings(),
+                            self.all_items, self._log_lines)
+        QApplication.clipboard().setText(text)
+        self.statusBar().showMessage("Diagnostics copied to the clipboard", 6000)
 
     def _on_thumb_ready(self, job_id, path, duration):
         self.detail_pane.set_thumb(job_id, path, duration)
@@ -1562,8 +1667,13 @@ class MainWindow(QMainWindow):
         if self._refresh_worker is not None:
             return
 
+        # Read the widgets here, on the GUI thread. A search or a Site/Date
+        # filter needs every row, not just the newest page.
+        everything = bool(self.search.text().strip() or self.site_box.currentData()
+                          or self.date_box.currentData() is not None)
+
         def fetch():
-            return self.api.jobs(), load_settings()
+            return self.api.jobs(everything=everything), load_settings()
 
         self._refresh_worker = _ApiFetchWorker(fetch, self)
         self._refresh_worker.result.connect(self._on_refreshed, Qt.QueuedConnection)
@@ -1875,6 +1985,8 @@ class MainWindow(QMainWindow):
         self._apply_toolbar_text()
         import gui_extras
         gui_extras.install(self)
+        import gui_v15
+        gui_v15.install(self)
 
     def _shell_dpad(self, d):
         if d in ("up", "down"):
@@ -1951,7 +2063,9 @@ class MainWindow(QMainWindow):
         text = (text or "").lower().strip()
         src = self.all_items
         f = self.current_filter
-        if f in ("All", "Unfinished") and not text:
+        site = self.site_box.currentData() or ""
+        days = self.date_box.currentData()
+        if f in ("All", "Unfinished") and not text and not site and days is None:
             try:
                 hrs = float(self._gui_settings.get("hide_old_errors_hours", 24) or 0)
             except (TypeError, ValueError):
@@ -1984,6 +2098,7 @@ class MainWindow(QMainWindow):
                 ]).lower()
                 return text in hay
             src = [x for x in src if matches(x)]
+        src = filter_rows(src, site, days)
         # Sort runs after filter+search so it only reorders visible rows.
         if self._sort_column is not None:
             def sort_key(x):
@@ -2021,6 +2136,10 @@ class MainWindow(QMainWindow):
         self.table.restore_selection(_ids, _cur)   # a rebuild clears the selection and the Shift anchor
         self._update_empty_state()
         self._update_details()                     # detail pane matches what is still selected
+
+    def _on_list_filter(self, *_):
+        self.apply_filter(self.search.text())   # at once, with the rows in hand
+        self.refresh()                          # then with the full history
 
     def select_category(self, name):
         self.current_filter = name
@@ -2189,6 +2308,10 @@ class MainWindow(QMainWindow):
         a_toolkit = m.addAction("Media Toolkit\u2026")
         a_copy_file = m.addAction("Copy file")
         a_copy_url = m.addAction("Copy URL")
+        src = source_action(j)
+        a_source = m.addAction(src[0]) if src else None
+        if j["status"] == "error":
+            a_resume.setText("Retry")
         a_props = m.addAction("Properties")
         m.addSeparator()
         a_select_all = m.addAction("Select all   (Ctrl+A)")
@@ -2235,6 +2358,8 @@ class MainWindow(QMainWindow):
                 self.api.convert(self._current_ctx, conv_actions[chosen])
             except Exception as e:
                 QMessageBox.warning(self, "Convert", str(e))
+        elif src and chosen == a_source:
+            self._open_source_page(src[1])
         elif chosen == a_remove:
             self._ctx_remove()
         elif chosen == a_delete_file:
@@ -2340,8 +2465,7 @@ class MainWindow(QMainWindow):
         j = next((x for x in self.model.items if x["id"] == jid), {})
         if QMessageBox.warning(
                 self, "Delete job & file",
-                f"Delete this job AND its file from disk?\n\n{j.get('filename', '')}\n\n"
-                "This cannot be undone.",
+                f"Delete this job and move its file to the Recycle Bin?\n\n{j.get('filename', '')}",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         try:

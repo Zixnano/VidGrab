@@ -62,9 +62,8 @@ TOKEN_PROTECTED_PATHS = {
     "/clear-failed", "/queue-status", "/dup-check", "/favicon",
     "/update-status", "/update-skip", "/ytdlp-update", "/ytdlp-rollback",
     "/reorder", "/theme", "/queue-running", "/delete-file", "/toolkit",
-    "/open-folder", "/diskspace",
+    "/open-folder", "/diskspace", "/thumb",
     "/archive", "/unarchive", "/archive-failed",
-    "/companion",
 }
 
 # Routes that may be driven with a /remote login cookie.
@@ -420,12 +419,8 @@ from routes_settings import settings_bp, update_settings, theme, logs_endpoint
 from routes_updates import updates_bp, update_status, update_skip, ytdlp_update_now, ytdlp_rollback, changelog_route
 from routes_remote import remote_bp, _REMOTE_COOKIE, _REMOTE_SESSION_TTL, _REMOTE_SESSIONS, _REMOTE_SESSION_LOCK, _new_remote_session, _valid_remote_session, _REMOTE_CSS, _remote_page, _remote_login_page, remote_login, _remote_action_form, remote_ui
 
-try:
-    from companion.api_routes import companion_bp
-except Exception as _companion_exc:   # optional feature: never block the server
-    companion_bp = None
-    log(f"companion routes not loaded: {_companion_exc}")
-
+from routes_skin import skin_bp
+app.register_blueprint(skin_bp)
 app.register_blueprint(health_bp)
 app.register_blueprint(pair_bp)
 app.register_blueprint(jobs_bp)
@@ -435,8 +430,6 @@ app.register_blueprint(probe_bp)
 app.register_blueprint(settings_bp)
 app.register_blueprint(updates_bp)
 app.register_blueprint(remote_bp)
-if companion_bp is not None:
-    app.register_blueprint(companion_bp)
 
 
 def run_server():
@@ -3006,6 +2999,18 @@ def _download_segment(job, url, idx, start, end, headers, part_path, cancel=None
                 # particular node here answers 200 instead of 206. Not a
                 # failure: set a flag so run_generic_segmented can fall
                 # back to single-stream, then abort this segment.
+                job["_segments_range_fail"] = True
+                if cancel is not None:
+                    cancel.set()
+                return
+            if r.status_code in (403, 416):
+                # 416: the size from the HEAD probe was larger than the real
+                # file, so this segment starts past the end. 403: the host
+                # refuses parallel/ranged connections (common on book and
+                # file-locker sites). Neither means the file can't be had:
+                # fall back to one plain stream, same as the 200 case above.
+                log(f"job {job.get('id')}: segment {idx} got HTTP {r.status_code}, "
+                    f"will retry as single-stream")
                 job["_segments_range_fail"] = True
                 if cancel is not None:
                     cancel.set()
@@ -7453,6 +7458,46 @@ class UpdateDialog(QDialog):
     def _pick(self, choice):
         self.choice = choice
         self.accept()
+"""Status bar buttons (shell, stickers) and the UI snapshot shortcut."""
+import time
+from pathlib import Path
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QShortcut, QKeySequence
+from PySide6.QtWidgets import QToolButton, QApplication
+import settings, gui_stickers
+from logging_setup import log
+
+def snapshot(win):
+    """Ctrl+Shift+P: save every open window (shell included) as PNGs."""
+    out = Path(settings.HOME) / "snapshots"
+    out.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%H%M%S")
+    n = 0
+    for w in QApplication.topLevelWidgets():
+        if w.isVisible() and w.width() > 200:
+            n += 1
+            w.grab().save(str(out / f"app_{stamp}_{n}_{type(w).__name__}.png"))
+    log(f"snapshot: {n} window(s) saved to {out}")
+    win.statusBar().showMessage(f"Saved {n} snapshot(s) to {out}", 5000)
+
+def install(win):
+    try:
+        gui_stickers.attach(win.shell)
+        if getattr(win, "_vg_extras", False):
+            return
+        win._vg_extras = True
+        for text, tip, fn in (("◐ Shell", "Shell on / off (Ctrl+Shift+S)", lambda b: win.toggle_shell()),
+                              ("★ Sticker", "Stickers for the shell", lambda b: gui_stickers.sticker_menu(win, b))):
+            b = QToolButton()
+            b.setText(text); b.setToolTip(tip)
+            b.clicked.connect(lambda _=False, b=b, fn=fn: fn(b))
+            win.statusBar().addPermanentWidget(b)
+        # Application-wide so it also works while a dialog is open.
+        s = QShortcut(QKeySequence("Ctrl+Shift+P"), win)
+        s.setContext(Qt.ApplicationShortcut)
+        s.activated.connect(lambda: snapshot(win))
+    except Exception as e:
+        log(f"extras: {e}")
 """Window sizing and stylesheet helpers shared by the GUI modules.
 
 fit_to_screen / install_fit: a dialog asks for the size it would like, and gets
@@ -9657,11 +9702,10 @@ class MainWindow(QMainWindow):
             self.setCentralWidget(self._root)
         self._root.show()
         self._apply_toolbar_text()
+        import gui_extras
+        gui_extras.install(self)
 
     def _shell_dpad(self, d):
-        hook = getattr(self, "_vg_pad_hook", None)
-        if hook is not None and hook("dpad", d):
-            return
         if d in ("up", "down"):
             n = self.model.rowCount()
             if not n:
@@ -9674,9 +9718,6 @@ class MainWindow(QMainWindow):
             self.select_category(names[(i + (-1 if d == "left" else 1)) % len(names)])
 
     def _shell_button(self, name):
-        hook = getattr(self, "_vg_pad_hook", None)
-        if hook is not None and hook("button", name):
-            return
         if name == "start":
             self.toggle_queue()
         elif name == "select":
@@ -10290,12 +10331,6 @@ def launch_gui(new_job_hook=None, home_dir=None, show_dialog_hook=None):
     _window = MainWindow()
     _apply_app_icon(_app, _window)
     _window.show()
-    # Companion (optional, local-only). A failure here must never stop the app starting.
-    try:
-        from companion.integration import install as _install_companion
-        _install_companion(_window)
-    except Exception as exc:
-        log(f"companion: not installed ({exc})")
     if new_job_hook is not None:
         new_job_hook(_window.new_job_hook())
     if show_dialog_hook is not None:
@@ -13259,6 +13294,200 @@ class Sidebar(QFrame):
         self._counts = counts
         for name in self.buttons:
             self._refresh_btn(name)
+"""Stickers on the handheld shell: turn any picture into a die-cut sticker and
+place it on the plastic. Drag to move, wheel to resize, Shift+wheel to rotate,
+right-click for more. Nothing here may stop the app from running."""
+import json, time
+from pathlib import Path
+from PySide6.QtCore import Qt, QEvent, QObject, QRect, QRectF
+from PySide6.QtGui import QImage, QPainter, QRegion, QTransform, QIcon, QPixmap
+from PySide6.QtWidgets import QWidget, QMenu, QFileDialog, QMessageBox
+import settings
+from logging_setup import log
+
+def _dir():
+    d = Path(settings.DB_PATH).parent / "stickers"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+def make_sticker(src):
+    """Picture -> transparent PNG with a white die-cut border. Returns file name."""
+    from PIL import Image, ImageDraw, ImageFilter, ImageOps, ImageChops
+    im = ImageOps.exif_transpose(Image.open(src)).convert("RGBA")
+    im.thumbnail((360, 360), Image.LANCZOS)
+    alpha = im.getchannel("A")
+    if alpha.getextrema()[0] > 250:
+        # No transparency: cut away the plain background that touches the edges.
+        w, h = im.size
+        rgb = im.convert("RGB")
+        pad = Image.new("RGB", (w + 2, h + 2), rgb.getpixel((0, 0)))
+        pad.paste(rgb, (1, 1))
+        key = (255, 0, 254)
+        ImageDraw.floodfill(pad, (0, 0), key, thresh=40)
+        diff = ImageChops.difference(pad.crop((1, 1, w + 1, h + 1)), Image.new("RGB", (w, h), key))
+        r, g, b = diff.split()
+        cut = ImageChops.lighter(ImageChops.lighter(r, g), b).point(lambda v: 255 if v else 0)
+        # Keep the whole picture if the cut would eat nearly all of it.
+        if sum(cut.histogram()[255:]) > w * h * 0.05:
+            alpha = cut
+            im.putalpha(alpha)
+    box = alpha.getbbox()
+    if box:
+        im = im.crop(box)
+    im = ImageOps.expand(im, 14, (0, 0, 0, 0))
+    edge = im.getchannel("A").filter(ImageFilter.MaxFilter(15)).filter(ImageFilter.GaussianBlur(0.8))
+    out = Image.new("RGBA", im.size, (255, 255, 255, 0))
+    out.putalpha(edge)
+    out.alpha_composite(im)
+    name = f"st_{int(time.time() * 1000)}.png"
+    out.save(_dir() / name)
+    return name
+
+class StickerLayer(QWidget):
+    def __init__(self, shell):
+        super().__init__(shell)
+        self.items, self.cache, self.drag = [], {}, None
+        try:
+            self.items = json.loads((_dir() / "layout.json").read_text("utf-8"))
+        except (OSError, ValueError):
+            pass
+        shell.installEventFilter(self)
+        self.sync()
+
+    def save(self):
+        try:
+            (_dir() / "layout.json").write_text(json.dumps(self.items), "utf-8")
+        except OSError as e:
+            log(f"stickers: could not save layout ({e})")
+
+    def _pix(self, name):
+        if name not in self.cache:
+            self.cache[name] = QImage(str(_dir() / name))
+        return self.cache[name]
+
+    def _geom(self, it):
+        img = self._pix(it["file"])
+        if img.isNull():
+            return None
+        s = it["size"] / max(img.width(), img.height())
+        t = QTransform()
+        t.translate(it["x"] * self.width(), it["y"] * self.height())
+        t.rotate(it.get("rot", 0))
+        t.scale(s, s)
+        t.translate(-img.width() / 2, -img.height() / 2)
+        return img, t
+
+    def sync(self):
+        """Cover the shell, but only take paint and clicks where a sticker is,
+        never over the screen."""
+        self.setGeometry(self.parentWidget().rect())
+        region = QRegion()
+        for it in self.items:
+            g = self._geom(it)
+            if g:
+                region += QRegion(g[1].mapRect(QRectF(g[0].rect())).toAlignedRect())
+        inner = self.parentWidget().inner
+        region -= QRegion(QRect(inner.mapTo(self.parentWidget(), inner.rect().topLeft()), inner.size()))
+        if region.isEmpty():
+            self.hide()
+        else:
+            self.setMask(region)
+            self.show()
+            self.raise_()
+        self.update()
+
+    def eventFilter(self, obj, e):
+        if e.type() in (QEvent.Resize, QEvent.Show, QEvent.LayoutRequest):
+            self.sync()
+        return False
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        for it in self.items:
+            g = self._geom(it)
+            if g:
+                p.setTransform(g[1])
+                p.drawImage(0, 0, g[0])
+
+    def add(self, name):
+        self.items.append({"file": name, "x": 0.89, "y": 0.81, "size": 60, "rot": 0})
+        self.save(); self.sync()
+
+    def _at(self, pos):
+        for it in reversed(self.items):
+            g = self._geom(it)
+            if g and g[1].mapRect(QRectF(g[0].rect())).contains(pos):
+                return it
+
+    def mousePressEvent(self, e):
+        it = self._at(e.position())
+        if not it:
+            return
+        self.items.remove(it); self.items.append(it)
+        if e.button() == Qt.RightButton:
+            m = QMenu(self)
+            acts = {m.addAction(t): k for k, t in
+                    (("big", "Bigger"), ("small", "Smaller"), ("rot", "Rotate"), ("del", "Remove"))}
+            k = acts.get(m.exec(e.globalPosition().toPoint()))
+            if k == "del":
+                self.items.remove(it)
+            elif k == "rot":
+                it["rot"] = (it.get("rot", 0) + 15) % 360
+            elif k:
+                it["size"] = max(30, min(300, it["size"] + (15 if k == "big" else -15)))
+            self.save()
+        else:
+            self.drag = it
+        self.sync()
+
+    def mouseMoveEvent(self, e):
+        if self.drag:
+            self.drag["x"] = min(0.99, max(0.01, e.position().x() / self.width()))
+            self.drag["y"] = min(0.99, max(0.01, e.position().y() / self.height()))
+            self.sync()
+
+    def mouseReleaseEvent(self, _e):
+        if self.drag:
+            self.drag = None
+            self.save()
+
+    def wheelEvent(self, e):
+        it = self._at(e.position())
+        step = 1 if (e.angleDelta().y() or e.angleDelta().x()) > 0 else -1
+        if it:
+            if e.modifiers() & Qt.ShiftModifier:
+                it["rot"] = (it.get("rot", 0) + 5 * step) % 360
+            else:
+                it["size"] = max(30, min(300, it["size"] + 6 * step))
+            self.save(); self.sync()
+
+def attach(shell):
+    if shell is not None and getattr(shell, "_stickers", None) is None:
+        shell._stickers = StickerLayer(shell)
+
+def sticker_menu(win, button):
+    if win.shell is None:
+        win.toggle_shell()
+    if win.shell is None:
+        return
+    attach(win.shell)
+    layer = win.shell._stickers
+    m = QMenu(win)
+    new = m.addAction("New sticker from picture…")
+    lib = {}
+    for f in sorted(_dir().glob("st_*.png"), reverse=True)[:12]:
+        lib[m.addAction(QIcon(QPixmap(str(f))), "Place again")] = f.name
+    picked = m.exec(button.mapToGlobal(button.rect().topLeft()))
+    if picked is new:
+        path, _ = QFileDialog.getOpenFileName(win, "Make a sticker", "", "Pictures (*.png *.jpg *.jpeg *.webp *.gif *.bmp)")
+        if path:
+            try:
+                layer.add(make_sticker(path))
+            except Exception as e:
+                QMessageBox.warning(win, "Sticker", f"Could not use that picture:\n{e}")
+    elif picked in lib:
+        layer.add(lib[picked])
 """QSS generation from the palette. Applied app-wide (launch_gui and after
 every Settings save), so the main window, dialogs and settings all follow
 the same tokens. Nothing in here should hardcode a color."""
@@ -18576,20 +18805,6 @@ def _coerce_status(v):
     return v if isinstance(v, JobStatus) else JobStatus(v)
 
 
-def _companion_notify(status, j):
-    """Tell the optional companion about a real status change. Cheap and failure-proof."""
-    name = {JobStatus.DONE: "job_finished", JobStatus.ERROR: "job_failed",
-            JobStatus.DOWNLOADING: "queue_active"}.get(status)
-    if name is None:
-        return
-    try:
-        from companion.events import publish
-        publish(name, {"job": {"id": j.get("id"), "url": j.get("url"), "status": j.get("status"),
-                               "size_total": j.get("size_total"), "size_done": j.get("size_done")}})
-    except Exception:
-        pass
-
-
 def transition(j, event):
     """Validate and apply a lifecycle event. Raises ValueError on illegal
     transitions — this is the single place allowed to mutate j["status"]
@@ -18617,8 +18832,6 @@ def transition(j, event):
             j["stop_evt"].clear()
     elif ev is JobEvent.STOP and j.get("stop_evt") is not None:
         j["stop_evt"].set()
-    if cur is not nxt:
-        _companion_notify(nxt, j)
     return nxt
 
 
@@ -22174,7 +22387,10 @@ def theme():
             "border_hi", "text", "text_soft", "text_muted", "text_dim", "accent",
             "accent_dim", "text_on_accent", "success", "warning", "error", "info",
             "radius", "font", "font_mono")
-    return jsonify({k: pal[k] for k in keys if k in pal})
+    from routes_skin import shell_colors
+    out = {k: pal[k] for k in keys if k in pal}
+    out["shell"] = shell_colors()
+    return jsonify(out)
 
 @settings_bp.route("/logs", methods=["GET"])
 def logs_endpoint():
@@ -22185,6 +22401,54 @@ def logs_endpoint():
         except queue.Empty:
             break
     return jsonify({"logs": lines[-200:]})
+"""Shell colors and download thumbnails, so the extension can mirror the app."""
+import subprocess
+from pathlib import Path
+from flask import Blueprint, jsonify, send_file, abort
+from settings import STATE, HOME
+
+skin_bp = Blueprint("skin", __name__)
+_VIDEO = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".flv"}
+_IMAGE = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+
+def shell_colors():
+    try:
+        from gui_shell import SHELLS
+        colors = dict(SHELLS.get(STATE.get("shell_color", "cream"), SHELLS["cream"]))
+        colors.update({k: v for k, v in (STATE.get("shell_colors") or {}).items() if v})
+        return colors
+    except Exception:
+        return {}
+
+@skin_bp.route("/thumb/<job_id>", methods=["GET"])
+def thumb(job_id):
+    from jobs import JOBS
+    from gui_common import _path_for
+    from engines import find_ffmpeg_dir
+    job = JOBS.get(job_id)
+    if not job or job.get("status") != "done":
+        abort(404)
+    src = Path(str(_path_for(job) or ""))
+    ext = src.suffix.lower()
+    if ext not in _VIDEO | _IMAGE or not src.is_file():
+        abort(404)
+    out = Path(HOME) / "thumbs" / f"ext_{job_id}.jpg"
+    if not out.exists() or out.stat().st_mtime < src.stat().st_mtime:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        folder = find_ffmpeg_dir()
+        exe = str(Path(folder) / "ffmpeg") if folder else "ffmpeg"
+        for seek in ("1", "0"):
+            try:
+                subprocess.run([exe, "-y", "-ss", seek, "-i", str(src), "-frames:v", "1",
+                                "-vf", "scale=160:-2", str(out)], capture_output=True,
+                               timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except (OSError, subprocess.TimeoutExpired):
+                break
+            if out.exists() and out.stat().st_size:
+                break
+    if not out.exists():
+        abort(404)
+    return send_file(out, mimetype="image/jpeg")
 """App / yt-dlp update and changelog routes."""
 
 import re
@@ -30213,9 +30477,6 @@ jobs:
           Get-ChildItem -Filter *.py | Where-Object {
             $_.Name -notin 'launcher.py','app_host.py','recovery_ui.py'
           } | Copy-Item -Destination "$root/app/"
-          # Companion package (a subfolder, so the *.py filter above does not catch it)
-          if (-not (Test-Path companion/integration.py)) { throw "companion folder missing from backend/" }
-          Copy-Item -Path companion -Destination "$root/app/" -Recurse
           if (-not (Test-Path "$root/app/vg_state.py")) { throw "app/vg_state.py missing" }
           # App icon: the Qt window loads app/icon.ico at runtime (the .spec files
           # use the same file for the exe). Looks where the specs look.
@@ -32105,7 +32366,6 @@ const VGBG = {
 self.VGBG = VGBG;
 try { importScripts("bg-features.js"); } catch (e) { VGLOG.error("boot", "bg-features.js failed to load", e); }
 try { importScripts("bg-library.js"); } catch (e) { VGLOG.error("boot", "bg-library.js failed to load", e); }
-try { importScripts("bg-companion.js"); } catch (e) { VGLOG.error("boot", "bg-companion.js failed to load", e); }
 VGLOG.info("boot", "service worker ready v" + chrome.runtime.getManifest().version);
 // bg-companion.js: companion pet messages for the panel. Loaded by background.js after bg-library.js:
 //   try { importScripts("bg-companion.js"); } catch (e) { VGLOG.error("boot", "bg-companion.js failed to load", e); }
@@ -36977,7 +37237,7 @@ async function refreshRecent() {
   try {
     const { apiToken } = await chrome.storage.local.get("apiToken");
     if (!apiToken) { box.style.display = "none"; return; }
-    const res = await fetch(`${BACKEND_BASE}/jobs`, { headers: { "X-API-Token": apiToken } });
+    const res = await fetch(`${BACKEND_BASE}/jobs?limit=25`, { headers: { "X-API-Token": apiToken } });
     if (!res.ok) { box.style.display = "none"; return; }
     // Keep the id (the object key) so a row can ask the app to open its folder.
     const jobsObj = await res.json();
@@ -36990,7 +37250,7 @@ async function refreshRecent() {
       const pct = j.size_total ? Math.min(100, Math.round(100 * (j.size_done || 0) / j.size_total))
                                : (j.status === "done" ? 100 : 0);
       const row = document.createElement("div");
-      row.className = "rjob" + (j.status === "error" ? " err" : "");
+      row.className = "rjob" + (j.status === "error" ? " err" : "") + (j.status === "done" ? " done" : "");
       const name = document.createElement("span");
       name.className = "rname"; name.textContent = j.filename || j.url; name.title = j.filename || "";
       const bar = document.createElement("div");
@@ -37011,7 +37271,37 @@ async function refreshRecent() {
       const right = document.createElement("span");
       right.textContent = j.status === "downloading" ? (j.speed || "") : fmtB(j.size_total);
       meta.appendChild(stat); meta.appendChild(right);
+      row.dataset.job = j._id;
       row.appendChild(name); row.appendChild(bar); row.appendChild(meta);
+      if (j.status === "error") {
+        // Say why it failed, and let the status word retry it.
+        const why = document.createElement("div");
+        why.className = "rwhy";
+        const raw = String(j.error || "");
+        // [pattern, plain label, needs a fresh visit to the source page]
+        const known = [[/sign in|log ?in|401|403|forbidden|not a bot|private/i, "Login or fresh link needed", true],
+          [/404|410|expired|not found|unavailable|removed/i, "Link expired or file removed", true],
+          [/geo|your country|region/i, "Blocked in your region", false],
+          [/429|rate.?limit|too many/i, "Site is rate limiting. Retry later", false],
+          [/disk|no space/i, "Disk is full", false],
+          [/timed? ?out|connection|network|resolve|reset/i, "Network problem", false]].find(([re]) => re.test(raw));
+        why.textContent = known ? known[1] : raw.slice(0, 140) || "No reason recorded";
+        why.title = j.error || "";
+        row.appendChild(why);
+        const page = j.page_url || j.referer;
+        if (known?.[2] && /^https?:/i.test(page || "")) {
+          const open = document.createElement("button");
+          open.type = "button"; open.textContent = "Open source page";
+          open.addEventListener("click", () => chrome.tabs.create({ url: page }));
+          row.appendChild(open);
+        }
+        stat.textContent = "error · retry";
+        stat.classList.add("link");
+        stat.addEventListener("click", async () => {
+          await fetch(`${BACKEND_BASE}/resume/${j._id}`, { method: "POST", headers: { "X-API-Token": apiToken } }).catch(() => {});
+          refreshRecent();
+        });
+      }
       list.appendChild(row);
     }
     box.style.display = "block";
@@ -37857,6 +38147,67 @@ async function setupSettings() {
   document.documentElement.classList.toggle("side", isSide);
   if (isSide) window.close = function () {};
 })();
+// skin.js: handheld-shell look for the popup. Shell colors come from theme.js,
+// download thumbnails from the app, page thumbnails from the page itself.
+(() => {
+  const BASE = "http://127.0.0.1:5757";
+  document.body.classList.add("vgskin");
+  const svg = (d) => `<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="${d}"/></svg>`;
+  const ICONS = { page: "M3 11 12 3l9 8v10h-6v-6H9v6H3z", library: "M3 4h8v16H3zm10 0h8v16h-8z",
+    queue: "M4 5h3v3H4zm5 0h11v3H9zM4 11h3v3H4zm5 0h11v3H9zM4 17h3v3H4zm5 0h11v3H9z",
+    archive: "M3 4h18v5H3zm1 7h16v9H4zm5 2v2h6v-2z", tools: "M21 7a5 5 0 0 1-7 5l-7 8-3-3 8-7a5 5 0 0 1 6-7l-3 3 3 3z" };
+  for (const [id, d] of Object.entries(ICONS)) document.getElementById("nav-" + id)?.insertAdjacentHTML("afterbegin", svg(d));
+
+  // Four simple chips that drive the existing type checkboxes.
+  const panel = document.getElementById("filterPanel");
+  if (panel) {
+    const KINDS = { All: null, Video: ["mp4", "webm", "m3u8"], Audio: ["mp3"], Files: ["image", "doc", "archive", "programs", "other"] };
+    const bar = document.createElement("div"); bar.className = "kinds";
+    for (const [name, kinds] of Object.entries(KINDS)) {
+      const b = document.createElement("button"); b.type = "button"; b.textContent = name;
+      b.addEventListener("click", () => {
+        panel.querySelectorAll("input[value]").forEach((c) => {
+          const on = !kinds || kinds.includes(c.value);
+          if (c.checked !== on) c.click();
+        });
+        bar.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+      });
+      bar.append(b);
+    }
+    panel.before(bar);
+  }
+
+  const cache = new Map();   // job id -> object URL, or "" when there is none
+  async function jobThumb(row) {
+    const id = row.dataset.job;
+    if (!cache.has(id)) {
+      cache.set(id, "");
+      const { apiToken } = await chrome.storage.local.get("apiToken");
+      const r = await fetch(`${BASE}/thumb/${encodeURIComponent(id)}`, { headers: { "X-API-Token": apiToken } }).catch(() => null);
+      if (r && r.ok) cache.set(id, URL.createObjectURL(await r.blob()));
+    }
+    if (cache.get(id)) put(row, cache.get(id));
+  }
+  function put(row, src) {
+    if (row.querySelector(".vgthumb")) return;
+    const img = document.createElement("img"); img.className = "vgthumb"; img.alt = ""; img.src = src;
+    img.onerror = () => img.remove();
+    row.classList.add("has-thumb");
+    row.prepend(img);
+  }
+
+  let poster = "";
+  const decorate = () => {
+    document.querySelectorAll(".rjob[data-job]:not(.has-thumb)").forEach(jobThumb);
+    if (poster) document.querySelectorAll("#mediaList .mrow:not(.has-thumb)").forEach((r) => put(r, poster));
+  };
+  new MutationObserver(decorate).observe(document.body, { childList: true, subtree: true });
+  chrome.tabs.query({ active: true, currentWindow: true })
+    .then(([tab]) => chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () =>
+      document.querySelector("video[poster]")?.poster || document.querySelector('meta[property="og:image"]')?.content || "" }))
+    .then((res) => { poster = res?.[0]?.result || ""; decorate(); })
+    .catch(() => {});
+})();
 // suno-hook.js: runs in the page's own world on suno.com (document_start).
 //
 // Suno's CDN now wants signed links, so a link guessed from the song id is
@@ -38554,6 +38905,9 @@ async function setupSettings() {
     if (!t) return;
     const root = document.documentElement.style;
     for (const [k, v] of Object.entries(MAP)) if (t[k]) root.setProperty(v, t[k]);
+    const SHELL = { top: "--sh-top", body: "--sh-body", bottom: "--sh-bottom", edge: "--sh-edge",
+      bezel: "--sh-bezel", power_led: "--sh-led", button_labels: "--sh-label" };
+    for (const [k, v] of Object.entries(SHELL)) if (t.shell?.[k]) root.setProperty(v, t.shell[k]);
   }
   async function load() {
     try {
@@ -39740,8 +40094,7 @@ function vgNormalize(raw) {
   <script src="popupshim.js"></script>
   <script src="popup.js"></script>
   <script src="panel.js"></script>
-  <script src="companion-anim.js"></script>
-  <script src="companion-panel.js"></script>
+  <script src="skin.js"></script>
 </body>
 </html>
 {
@@ -39891,5 +40244,45 @@ pre.log { max-height: 220px; overflow: auto; font-size: 10px; background: var(--
 .prev .pp { display: inline-block; padding: 3px 12px; border-radius: 999px; background: var(--pac, var(--ac)); color: var(--pon, var(--on-ac)); font-size: 12px; font-weight: 600; }
 .sw { display: inline-block; width: 14px; height: 14px; border-radius: 3px; border: 1px solid var(--bd-hi); vertical-align: -3px; margin-right: 3px; }
 kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--bd-hi); border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; background: var(--elev); }
+
+/* ---- 4.7 streamline ---- */
+:root { --r: 12px; }
+.hdr { padding-bottom: 6px; }
+.hdr small { display: none; }
+.tabs { gap: 4px; border: 0; background: var(--panel); border-radius: var(--r); padding: 3px; }
+.tabs .tab { flex: 1; border: 0; border-radius: 9px; padding: 6px 4px; }
+.tabs .tab.active { background: var(--elev); color: var(--tx); box-shadow: inset 0 0 0 1px var(--bd-hi); }
+#status { padding: 4px 10px; font-size: 11px; background: transparent; }
+#recent h2 { font-size: 11px; color: var(--mu); margin: 6px 2px; }
+#recentList { background: var(--panel); border-radius: var(--r); overflow: hidden; }
+#recentList .rjob { border: 0; border-bottom: 1px solid var(--bd); border-radius: 0; margin: 0; padding: 6px 10px; background: none; }
+#recentList .rjob:last-child { border-bottom: 0; }
+#recentList .rname { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#recentList .rjob.done .rbar { display: none; }
+#recentList .rbar { height: 2px; margin: 3px 0; }
+#recentList .rwhy { font-size: 11px; color: var(--mu); overflow-wrap: anywhere; }
+#recentList .link { cursor: pointer; }
+#filterPanel { border: 0; background: none; padding: 4px 0; }
+button { border-radius: 9px; }
+
+/* ---- handheld shell (mirrors the app's shell colors) ---- */
+html { background: linear-gradient(var(--sh-top, #3a3c40), var(--sh-body, #2b2d30) 45%, var(--sh-bottom, #1c1d20)); }
+body.vgskin { margin: 26px 10px 14px; border: 5px solid var(--sh-bezel, #0e0f11); border-radius: 16px; background: var(--bg); box-shadow: 0 0 0 1px var(--sh-edge, #111); }
+body.vgskin::before { content: "POWER"; position: absolute; top: 8px; right: 30px; font: 700 9px sans-serif; letter-spacing: 1px; color: var(--sh-label, #999); }
+body.vgskin::after { content: ""; position: absolute; top: 8px; right: 14px; width: 10px; height: 10px; border-radius: 50%; background: var(--sh-led, #5fd06a); box-shadow: 0 0 6px var(--sh-led, #5fd06a); }
+#vgnav { gap: 4px; }
+#vgnav button { flex: 1; display: flex; align-items: center; justify-content: center; gap: 4px; padding: 7px 2px; background: var(--panel); border: 1px solid var(--bd); }
+#vgnav button[aria-selected="true"] { background: var(--ac-dim); border-color: var(--ac); color: var(--tx); }
+.kinds { display: flex; gap: 6px; margin: 6px 0; }
+.kinds button { flex: 1; border-radius: 99px; padding: 6px; background: var(--panel); color: var(--tx-soft); border: 1px solid var(--bd); }
+.kinds button.on { background: var(--ac-dim); color: var(--tx); }
+#filterPanel > label:not(.tiny) { display: none; }
+.vgthumb { width: 56px; height: 36px; object-fit: cover; border-radius: 6px; flex: none; }
+#recentList .rjob.has-thumb { display: grid; grid-template-columns: 56px minmax(0, 1fr); column-gap: 8px; }
+#recentList .rjob.has-thumb > :not(.vgthumb) { grid-column: 2; }
+#recentList .rjob.has-thumb > .vgthumb { grid-row: 1 / span 4; }
+
+html { min-height: 100%; background-repeat: no-repeat; background-color: var(--sh-bottom, #1c1d20); }
+#vgnav button { border-radius: 9px; }
  
 === END OF BUNDLE === 

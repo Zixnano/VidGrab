@@ -58,6 +58,13 @@ def _int_arg(name, default):
     return v
 
 
+@jobs_bp.route("/sites", methods=["GET"])
+def sites():
+    """Every source site in the unarchived history, for the Site filter."""
+    found = {j.get("source_site") for j in list(JOBS.values()) if not j.get("archived")}
+    return jsonify({"sites": sorted(s for s in found if s)})
+
+
 @jobs_bp.route("/jobs", methods=["GET"])
 def jobs():
     """Job list, paged. The body is still {job_id: job}; the paging facts
