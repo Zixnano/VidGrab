@@ -1,6 +1,6 @@
 @echo off
 setlocal enabledelayedexpansion
-cd /d "%~dp0"
+cd /d "%~dp0..\"
 
 git rev-parse --is-inside-work-tree >nul 2>&1
 if errorlevel 1 (
@@ -54,7 +54,7 @@ echo.
 echo Pulling latest changes (rebase)...
 git pull --rebase origin main
 if errorlevel 1 (
-    echo Pull failed - resolve conflicts, then: git rebase --continue, and re-run push.bat
+    echo Pull failed - resolve conflicts, then: git rebase --continue, and re-run tools\push.bat
     pause
     exit /b 1
 )

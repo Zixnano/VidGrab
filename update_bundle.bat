@@ -1,11 +1,11 @@
 @echo off
 setlocal enableextensions
 
-echo Updating everything_bundle.txt...
+echo Updating _ai\everything_bundle.txt...
 
 :: 1. Define the output file and the target folder
-set "OUTFILE=everything_bundle.txt"
-set "ROOT=%~dp0"
+set "OUTFILE=_ai\everything_bundle.txt"
+set "ROOT=%~dp0..\"
 cd /d "%ROOT%"
 
 :: Delete the old bundle so we start fresh
@@ -39,6 +39,6 @@ type extension\*.js extension\*.html extension\*.json extension\*.css >> "%OUTFI
 echo. >> "%OUTFILE%"
 echo === END OF BUNDLE === >> "%OUTFILE%"
 
-echo Done! everything_bundle.txt has been updated.
+echo Done! _ai\everything_bundle.txt has been updated.
 echo.
 pause

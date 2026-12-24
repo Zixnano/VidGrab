@@ -1007,6 +1007,8 @@ class MainWindow(QMainWindow):
         a = QAction("Copy diagnostics", self); a.triggered.connect(self.copy_diagnostics); tm.addAction(a)
         a = QAction("About Video Grabber…", self); a.triggered.connect(self.show_about); tm.addAction(a)
         a = QAction("Restart in Recovery Mode…", self); a.triggered.connect(self._restart_in_recovery); tm.addAction(a)
+        import gui_view
+        gui_view.install(self)
 
     def _apply_styles(self):
         # All styling now comes from gui_style.build_qss (app-wide), so the
@@ -2268,16 +2270,17 @@ class MainWindow(QMainWindow):
         self.api.reload_token()
         QMessageBox.information(self, "Token reloaded", f"Token is now: {self.api.token[:8]}…")
 
-    def context_menu(self, pos):
+    def context_menu(self, pos, view=None):
+        view = view or self.table
         # Resolve the row from the click position itself — the selection
         # model may have been wiped by the 1s refresh by the time the user
         # picks a menu item, so handlers key off self._current_ctx instead.
-        idx = self.table.indexAt(pos)
+        idx = view.indexAt(pos)
         if not idx.isValid() or idx.row() >= len(self.model.items):
             if self.model.items:           # empty space: just offer Select all
                 em = QMenu(self)
                 if em.addAction("Select all   (Ctrl+A)") == em.exec(
-                        self.table.viewport().mapToGlobal(pos)):
+                        view.viewport().mapToGlobal(pos)):
                     self.table.selectAll()
             return
         self._current_ctx = self.model.items[idx.row()]["id"]
@@ -2327,7 +2330,7 @@ class MainWindow(QMainWindow):
         a_resume.setEnabled(j["status"] in ("paused", "stopped", "error") or retrying)
         a_stop.setEnabled(j["status"] in ("downloading", "queued"))
         a_redl.setEnabled(j["status"] in ("done", "error", "stopped"))
-        chosen = m.exec(self.table.viewport().mapToGlobal(pos))
+        chosen = m.exec(view.viewport().mapToGlobal(pos))
         # Re-look-up the row now: a refresh may have replaced it while the
         # menu was open, so every handler below reads the fresh dict.
         j = next((x for x in self.model.items

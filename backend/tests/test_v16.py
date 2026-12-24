@@ -51,3 +51,15 @@ def test_vault_follows_a_moved_file(tmp_path, monkeypatch):
     c = gui_vault.db()
     assert c.execute("SELECT path FROM files").fetchall() == [(str(second),)]
     c.close()
+
+def test_sticker_effects_change_the_shape_and_shade():
+    pytest.importorskip("numpy")
+    from PIL import Image
+    from sticker_art import render
+    cut = Image.new("RGBA", (120, 120), (200, 80, 80, 255))
+    plain = render(cut, outline=10, seed=3)
+    ripped = render(cut, outline=10, tear=14, seed=3)
+    creased = render(cut, outline=10, crinkle=80, seed=3)
+    assert plain.getpixel((plain.width // 2, plain.height // 2))[:3] == (200, 80, 80)
+    assert ripped.size != plain.size
+    assert creased.convert("RGB").tobytes() != plain.convert("RGB").tobytes()

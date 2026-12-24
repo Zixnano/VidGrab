@@ -4,7 +4,7 @@ import os, time, zipfile
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
-root = Path(__file__).resolve().parent
+root = Path(__file__).resolve().parents[1]
 out = Path(os.environ["USERPROFILE"]) / "Downloads" / "VideoGrabber" / "snapshots"
 out.mkdir(parents=True, exist_ok=True)
 # Stand-in for the chrome API, so pages render outside the browser.

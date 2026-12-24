@@ -37,8 +37,8 @@ import time
 from pathlib import Path
 
 OUT_DIR_NAME = "_ai"
-NOTES_NAME = "PROJECT_NOTES.md"
-STATUS_NAME = "STATUS.md"
+NOTES_NAME = "docs/PROJECT_NOTES.md"
+STATUS_NAME = "docs/STATUS.md"
 
 # Folders that are never scanned (also anything starting with "dist" or "build").
 EXCLUDE_DIRS = {
@@ -474,7 +474,7 @@ STATUS_STUB = """# Status (hand-kept: use the todo / done commands or edit direc
 
 
 def status_path(root):
-    for base in (root, Path(__file__).resolve().parent):
+    for base in (root, Path(__file__).resolve().parents[1]):
         if (base / STATUS_NAME).exists():
             return base / STATUS_NAME
     return root / STATUS_NAME
@@ -560,7 +560,7 @@ def cmd_install_hook(root, _args):
 
 
 def project_md(root, files):
-    notes_path = Path(__file__).resolve().parent / NOTES_NAME
+    notes_path = Path(__file__).resolve().parents[1] / NOTES_NAME
     if not notes_path.exists():
         notes_path = root / NOTES_NAME
     notes = notes_path.read_text(encoding="utf-8", errors="replace") if notes_path.exists() \
@@ -723,7 +723,7 @@ def cmd_extract(_root, args):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Video Grabber AI hand-off builder")
-    ap.add_argument("--root", default=str(Path(__file__).resolve().parent))
+    ap.add_argument("--root", default=str(Path(__file__).resolve().parents[1]))
     sub = ap.add_subparsers(dest="cmd")
     bp = sub.add_parser("build", help="PROJECT.md, OUTLINE.md and bundle.txt (default)")
     bp.add_argument("-q", "--quiet", action="store_true")

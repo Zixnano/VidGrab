@@ -1,10 +1,9 @@
-"""Grid view (Ctrl+G) and off-peak holding, added as status bar buttons."""
-import json, subprocess, threading, time
+"""Off-peak holding, thumbnails for the grid, and startup of the background helpers."""
+import json, subprocess, time
 from pathlib import Path
-from PySide6.QtCore import Qt, QSize, QTimer
-from PySide6.QtGui import QIcon, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QDialog, QVBoxLayout, QListWidget, QListWidgetItem, QToolButton,
-                               QMenu, QInputDialog, QStyle)
+from PySide6.QtCore import QTimer
+from PySide6.QtGui import QCursor
+from PySide6.QtWidgets import QMenu, QInputDialog
 import settings
 from gui_common import _path_for
 from logging_setup import log
@@ -36,43 +35,6 @@ def _thumb(job):
             if out.exists():
                 break
     return out if out.exists() else None
-
-def show_grid(win):
-    d = QDialog(win); d.setWindowTitle("Grid view"); d.resize(820, 560)
-    lst = QListWidget(); lst.setViewMode(QListWidget.IconMode); lst.setResizeMode(QListWidget.Adjust)
-    lst.setMovement(QListWidget.Static); lst.setIconSize(QSize(160, 100)); lst.setGridSize(QSize(180, 140))
-    QVBoxLayout(d).addWidget(lst)
-    todo = []
-    for job in [j for j in win.model.items if j.get("status") == "done"]:
-        it = QListWidgetItem(d.style().standardIcon(QStyle.SP_FileIcon), str(job.get("filename", "")))
-        it.setData(Qt.UserRole, job["id"]); it.setToolTip(it.text()); lst.addItem(it)
-        todo.append((it, job))
-    if not todo:
-        lst.addItem("No finished downloads in the current list yet.")
-    lst.itemDoubleClicked.connect(lambda it: it.data(Qt.UserRole) and win._open_selected(folder=False, job_id=it.data(Qt.UserRole)))
-    ready, stop = [], threading.Event()
-    def make():     # ffmpeg can take seconds, so never on the UI thread
-        for it, job in todo:
-            if stop.is_set():
-                return
-            try:
-                p = _thumb(job)
-            except Exception as e:
-                log(f"grid thumbnail: {e}")
-                continue
-            if p:
-                ready.append((it, str(p)))
-    worker = threading.Thread(target=make, daemon=True)
-    worker.start()
-    def show():
-        while ready:
-            it, p = ready.pop(0)
-            it.setIcon(QIcon(p))
-        if not worker.is_alive() and not ready:
-            t.stop()
-    t = QTimer(d); t.timeout.connect(show); t.start(100)
-    d.exec()
-    stop.set(); t.stop()
 
 class OffPeak:
     """Pause chosen jobs now and resume them once the off-peak window opens."""
@@ -130,7 +92,7 @@ class OffPeak:
         if self.data["held"] and self.is_open():
             self.release()
 
-    def menu(self, button):
+    def menu(self):
         m = QMenu(self.win)
         sel = [self.win.model.items[i.row()] for i in self.win.table.selectionModel().selectedRows()]
         a = m.addAction(f"Hold selected until {self.data['start']:02d}:00")
@@ -138,7 +100,7 @@ class OffPeak:
         c = m.addAction(f"Resume {len(self.data['held'])} held now")
         s = m.addAction("Set start hour…")
         e = m.addAction("Set end hour…")
-        got = m.exec(button.mapToGlobal(button.rect().topLeft()))
+        got = m.exec(QCursor.pos())
         if got is a: self.hold(sel)
         elif got is b:
             from jobs import JOBS
@@ -152,32 +114,16 @@ class OffPeak:
             if ok:
                 self.data[key] = v; self.save()
 
-TIPS = {"▦ Grid": "Finished downloads as thumbnails (Ctrl+G)", "☾ Off-peak": "Hold downloads until your quiet hours",
-        "Rules": "Rename or move finished files by site", "Subs": "Auto-download new videos from a channel",
-        "Vault": "Tags, notes, missing files and backups"}
-
 def install(win):
+    """Background parts only; their menu entries live in gui_view."""
     if getattr(win, "_vg_v15", False):
         return
     try:
         win._vg_v15 = True
         win._offpeak = OffPeak(win)
-        for text, fn in (("▦ Grid", lambda b: show_grid(win)), ("☾ Off-peak", win._offpeak.menu)):
-            b = QToolButton(); b.setText(text); b.setToolTip(TIPS[text])
-            b.clicked.connect(lambda _=False, b=b, fn=fn: fn(b))
-            win.statusBar().addPermanentWidget(b)
-            if "Off-peak" in text:
-                win._offpeak.button = b
-                win._offpeak.save()
-        QShortcut(QKeySequence("Ctrl+G"), win).activated.connect(lambda: show_grid(win))
         import gui_auto, gui_vault
         win._auto = gui_auto.Auto(win)
         win._indexer = gui_vault.Indexer(win)
         QTimer.singleShot(5000, win._indexer.run)
-        for text, fn in (("Rules", win._auto.edit_rule), ("Subs", win._auto.edit_subs),
-                         ("Vault", lambda: gui_vault.show_vault(win))):
-            b = QToolButton(); b.setText(text); b.setToolTip(TIPS[text])
-            b.clicked.connect(lambda _=False, fn=fn: fn())
-            win.statusBar().addPermanentWidget(b)
     except Exception as e:
         log(f"v15 extras: {e}")
