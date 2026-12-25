@@ -109,6 +109,8 @@ class GridView(QListView):
         self.setMovement(QListView.Static)
         self.setUniformItemSizes(True)
         self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        # Always on, so the width does not change when rows start to overflow.
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         self.setMouseTracking(True)
         self.setMinimumHeight(120)
         self.setItemDelegate(CardDelegate(self, win.model, self.thumbs))
@@ -129,7 +131,9 @@ class GridView(QListView):
 
     def fit_cards(self):
         """Stretch the cards so each row fills the box edge to edge."""
-        width = self.viewport().width() - 1
+        # Qt's icon layout keeps room for a scrollbar when it wraps; allow for
+        # it, or the last card of each row drops down and leaves a gap.
+        width = self.viewport().width() - 2
         if width < 100:
             return
         cell = QSize(width // max(1, width // CARD.width()), CARD.height())

@@ -1,6 +1,6 @@
 """Responsive layout: columns always fit the table, the header right-click menu
 toggles columns, and the detail pane is never squeezed below its buttons."""
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QLabel, QMenu
 
 # Logical columns: 0 Name, 1 Size, 2 Progress, 3 Speed, 4 Status,
@@ -83,6 +83,26 @@ class ColumnFit(QObject):
             QTimer.singleShot(150, self.settle)
         else:
             self.fit()
+
+    def dropdown(self, col, sort):
+        """Left-click on a header other than Name: sort, hide, or pick columns."""
+        hh = self.table.horizontalHeader()
+        m = QMenu(hh)
+        up = m.addAction("Sort ascending")
+        down = m.addAction("Sort descending")
+        hide = m.addAction("Hide this column")
+        m.addSeparator()
+        more = m.addAction("Choose columns\u2026")
+        pos = hh.viewport().mapToGlobal(QPoint(hh.sectionViewportPosition(col), hh.height()))
+        picked = m.exec(pos)
+        if picked is up or picked is down:
+            sort(col, picked is up)
+        elif picked is hide:
+            self.off.add(col)
+            self.write({"hidden_cols": sorted(self.off)})
+            self.fit()
+        elif picked is more:
+            self.menu(QPoint(hh.sectionViewportPosition(col), hh.height()))
 
     def menu(self, pos):
         hh = self.table.horizontalHeader()

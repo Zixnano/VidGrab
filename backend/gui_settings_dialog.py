@@ -201,6 +201,7 @@ class SettingsDialog(QDialog):
         _ts_lay.addWidget(self.text_preview)
         self.text_scale.valueChanged.connect(self._update_text_preview)
         self._update_text_preview(_cur)
+        _ts_row.setMaximumHeight(44)     # the slider must not stretch the page
         gl.addRow("Text size", _ts_row)
         # Batch 2: App Font. Every installed family; "Theme default" keeps the
         # preset's own font. Saved as settings "app_font".

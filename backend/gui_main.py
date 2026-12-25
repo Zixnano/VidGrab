@@ -828,7 +828,9 @@ class MainWindow(QMainWindow):
         _table_shadow.setBlurRadius(16)
         _table_shadow.setOffset(0, 4)
         _table_shadow.setColor(QColor(0, 0, 0, 80))
-        self.table.setGraphicsEffect(_table_shadow)
+        # Not attached: a graphics effect on the table, nested inside the view
+        # fade, can leave cells unpainted and slows every scroll.
+        _table_shadow.deleteLater()
         self.table.setModel(self.model)
         self.table.setItemDelegate(ProgressDelegate(self.table))
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -2064,6 +2066,13 @@ class MainWindow(QMainWindow):
         else:
             self._sort_column = col
             self._sort_ascending = True
+        self.model.headerDataChanged.emit(Qt.Horizontal, 0, len(self.model.HEADERS) - 1)
+        self.apply_filter(self.search.text())
+        if col != 0:
+            self._cols.dropdown(col, self._set_sort)
+
+    def _set_sort(self, col, ascending):
+        self._sort_column, self._sort_ascending = col, ascending
         self.model.headerDataChanged.emit(Qt.Horizontal, 0, len(self.model.HEADERS) - 1)
         self.apply_filter(self.search.text())
 
