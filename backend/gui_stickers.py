@@ -222,18 +222,30 @@ class StickerLayer(QWidget):
         if (e.type() == QEvent.MouseButtonPress and self.selected is not None and obj is not self
                 and isinstance(obj, QWidget) and obj.window() is self.window()):
             self.select(None)
+        if obj is self.parentWidget() and e.type() in (QEvent.Resize, QEvent.StyleChange,
+                                                      QEvent.PaletteChange):
+            self._surface = None          # the shell changed shape or color
         if obj is self.parentWidget() and e.type() in (QEvent.Resize, QEvent.Show, QEvent.LayoutRequest):
             self.sync()
         return False
 
     def paintEvent(self, _e):
+        import gui_relief
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         for it in self.items:
             g = self._geom(it)
             if g:
-                p.setTransform(g[1])
-                p.drawImage(0, 0, g[0])
+                lift = getattr(self, "_lift", None)
+                if self.drag and it is self.selected:
+                    lift = (it, 1.08)            # peeled up while it is carried
+                if lift and lift[0] is it:
+                    c = g[1].map(QPointF(g[0].width() / 2, g[0].height() / 2))
+                    k = lift[1]
+                    p.setTransform(g[1] * QTransform(k, 0, 0, k, c.x() * (1 - k), c.y() * (1 - k)))
+                    p.drawImage(0, 0, g[0])
+                else:
+                    gui_relief.draw(self, p, it, g[0], g[1])
         it = self.selected
         if it is None or not self._geom(it):
             return
@@ -298,7 +310,21 @@ class StickerLayer(QWidget):
         acts = {m.addAction(t): k for k, t in
                 (("edit", "Edit…"), ("big", "Bigger"), ("small", "Smaller"), ("left", "Rotate left"),
                  ("right", "Rotate right"), ("copy", "Duplicate"), ("back", "Send to back"), ("del", "Remove"))}
-        k = acts.get(m.exec(at))
+        from sticker_styles import STYLES
+        borders = QMenu("Border style", m)
+        m.insertMenu(list(acts)[1], borders)
+        styles = {}
+        for name in STYLES:
+            a = borders.addAction(name.capitalize())
+            a.setCheckable(True)
+            a.setChecked(it.get("style", "classic") == name)
+            styles[a] = name
+        picked = m.exec(at)
+        if picked in styles:
+            it["style"] = styles[picked]      # this sticker only
+            self.save(); self.sync()
+            return
+        k = acts.get(picked)
         if k == "edit":
             return self.edit(it)
         if k == "del":
@@ -336,6 +362,9 @@ class StickerLayer(QWidget):
     def mouseReleaseEvent(self, _e):
         if self.drag:
             self.drag = None
+            if self.selected is not None:
+                import gui_motion
+                gui_motion.slap(self, self.selected)
             self.save()
             self.idle.start(6000)
 
@@ -379,33 +408,45 @@ def sticker_menu(win, button=None):
         sub = m.addMenu("Edit a sticker on the shell")
         for it in layer.items:
             edits[sub.addAction(QIcon(QPixmap.fromImage(picture(it))), "Edit…")] = it
-    styles, loads = {}, {}
+    loads = {}
     layouts_file = _dir() / "layouts.json"
     try:
         layouts = json.loads(layouts_file.read_text("utf-8"))
     except (OSError, ValueError):
         layouts = {}
-    if layer.items:
-        sub = m.addMenu("Border style")
-        for it in layer.items:
-            one = sub.addMenu(QIcon(QPixmap.fromImage(picture(it))), "Sticker")
-            for name in ("classic", "double", "holographic", "polaroid"):
-                styles[one.addAction(name.title())] = (it, name)
     keep = m.addAction("Save this layout") if layer.items else None
     if layouts:
         sub = m.addMenu("Load a layout")
         for name in layouts:
             loads[sub.addAction(name)] = name
+    renames, drops = {}, {}
+    if layouts:
+        for title, store in (("Rename a layout", renames), ("Delete a layout", drops)):
+            sub = m.addMenu(title)
+            for name in layouts:
+                store[sub.addAction(name)] = name
     # The status bar button passes itself; the Shell menu passes nothing.
     picked = m.exec(QCursor.pos() if button is None else button.mapToGlobal(button.rect().topLeft()))
-    if picked in styles:
-        it, name = styles[picked]
-        it["style"] = name
-        layer.save()
-        layer.sync()
-        layer.update()
+    if picked in renames or picked in drops:
+        old = renames.get(picked) or drops.get(picked)
+        if picked in drops:
+            layouts.pop(old, None)
+        else:
+            from PySide6.QtWidgets import QInputDialog
+            new_name, ok = QInputDialog.getText(win, "Rename layout", "Name:", text=old)
+            new_name = new_name.strip()
+            if not ok or not new_name or new_name in layouts:
+                return
+            layouts[new_name] = layouts.pop(old)
+        try:
+            layouts_file.write_text(json.dumps(layouts), "utf-8")
+        except OSError as e:
+            log(f"sticker layout: {e}")
     elif picked is not None and picked is keep:
-        layouts[f"Layout {len(layouts) + 1}"] = layer.items
+        n = 1
+        while f"Layout {n}" in layouts:
+            n += 1
+        layouts[f"Layout {n}"] = layer.items
         try:
             layouts_file.write_text(json.dumps(layouts), "utf-8")
         except OSError as e:

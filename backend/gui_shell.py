@@ -62,8 +62,20 @@ SHELLS = {
     "bloody": _shell("#6a1a1a", "#4a1010", "#2a0808", "#150404",
                      dpad="#3a0808", dpad_hi="#5a1010", select_start="#6a2222",
                      button_labels="#e8c8c8", power_led="#c03030", bezel="#0a0202"),
+    "grape": _shell("#7d6bb5", "#54448c", "#352a60", "#1e1740",
+                    dpad="#211a3c", select_start="#8b7cc0", button_labels="#e4dcff"),
+    "pearl": _shell("#f7f1e8", "#e6ddd0", "#c9bfb0", "#978d7f"),
+    "midnight": _shell("#2a2a30", "#141418", "#08080a", "#000000",
+                       dpad="#050506", select_start="#2e2e34", button_labels="#a8a8b4"),
+    "retro_grey": _shell("#dedbd6", "#c4c0ba", "#9d9993", "#6e6a65",
+                         select_start="#b22c32", button_labels="#8a1f25", power_led="#e8404a"),
+    "lavender": _shell("#e4dfee", "#cbc4dc", "#a89fc0", "#776e92",
+                       dpad="#5b4a8a", dpad_hi="#7d6bb5", select_start="#8b7cc0",
+                       button_labels="#4a3d75"),
 }
 SHELL_NAMES = {
+    "grape": "Grape", "pearl": "Pearl", "midnight": "Midnight",
+    "retro_grey": "Retro grey", "lavender": "Lavender",
     "cream": "Cream", "black": "Matte black", "indigo": "Indigo", "silver": "Silver",
     "crystal": "Crystal", "atomic_purple": "Atomic purple", "graphite": "Graphite",
     "ruby": "Ruby", "sapphire": "Sapphire", "mint": "Mint", "sunset": "Sunset",
@@ -517,10 +529,20 @@ class ShellFrame(QWidget):
         p.drawEllipse(QPointF(cx, dy), 9, 9)
         # A / B: one diagonal recessed track, two raised round keys
         ay = max(340, h * 0.55)
-        track = self._xpath(cx + 9, ay - 4, 160, 76, -26)
+        spots = {"a": (cx + 46, ay - 22), "b": (cx - 28, ay + 14)}
+        slot = (cx + 9, ay - 4, 160, 76, -26)
+        if self.color in ("retro_grey", "pearl"):          # level pair
+            spots = {"a": (cx + 36, ay), "b": (cx - 36, ay)}
+            slot = (cx, ay, 156, 76, 0)
+        elif self.color in ("midnight", "lavender"):       # stacked pair
+            spots = {"a": (cx, ay - 36), "b": (cx, ay + 36)}
+            slot = (cx, ay, 156, 76, -90)
+        track = self._xpath(*slot)
         self._well_path(p, track, body, edge, dark)
-        for name, (x, y) in {"a": (cx + 46, ay - 22), "b": (cx - 28, ay + 14)}.items():
+        for name, (x, y) in spots.items():
             key = QPainterPath()
+            sink = 2 if getattr(self, "_pressed", None) == name else 0
+            y += sink
             key.addEllipse(QPointF(x, y), 30, 30)
             self._raised(p, key, ctl_hi, ctl, QColor("#000"))
             f2 = p.font(); f2.setPixelSize(22); f2.setBold(True); f2.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0); p.setFont(f2)
@@ -559,7 +581,8 @@ class ShellFrame(QWidget):
             pill_top, pill_bot, pill_line = pill.lighter(108), pill.darker(108), pill.darker(140)
         for name, x in (("select", cx - 38), ("start", cx + 38)):
             self._well_path(p, self._xpath(x, by, 62, 24, -22), body, edge, dark)
-            self._raised(p, self._xpath(x, by, 48, 16, -22), pill_top, pill_bot, pill_line, shadow=80, lit=110)
+            sink = 2 if getattr(self, "_pressed", None) == name else 0
+            self._raised(p, self._xpath(x, by + sink, 48, 16, -22), pill_top, pill_bot, pill_line, shadow=80, lit=110)
             p.setPen(label)
             p.drawText(QRectF(x - 40, by + 22, 80, 16), Qt.AlignCenter, name.upper())
             self._hits[name] = QRectF(x - 28, by - 14, 56, 28)
@@ -575,10 +598,19 @@ class ShellFrame(QWidget):
         name = self._hit(e.position())
         if name is None:
             return super().mousePressEvent(e)
+        if getattr(self.window(), "animations_enabled", True):
+            self._pressed = name
+            self.update()
         if name in ("up", "down", "left", "right"):
             self.dpad.emit(name)
         else:
             self.button.emit(name)
+
+    def mouseReleaseEvent(self, e):
+        if getattr(self, "_pressed", None):
+            self._pressed = None
+            self.update()
+        super().mouseReleaseEvent(e)
 
     def mouseMoveEvent(self, e):
         self.setCursor(QCursor(Qt.PointingHandCursor if self._hit(e.position()) else Qt.ArrowCursor))

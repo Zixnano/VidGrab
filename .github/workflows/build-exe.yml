@@ -195,11 +195,15 @@ jobs:
           }
           $lines | Set-Content -Path "SHA256SUMS-v${env:GITHUB_RUN_NUMBER}.txt" -Encoding ascii
 
+      - name: Release notes
+        run: python add_change.py --notes release_notes.md
+
       - name: Create or update release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ github.run_number }}
           name: "Build ${{ github.run_number }}"
+          body_path: backend/release_notes.md
           body: |
             Automatic build from commit ${{ github.sha }}.
             ${{ github.event.head_commit.message }}

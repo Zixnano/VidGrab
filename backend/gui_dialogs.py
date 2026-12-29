@@ -98,8 +98,20 @@ class WhatsNewDialog(QDialog):
     def __init__(self, parent, api):
         super().__init__(parent)
         self.setWindowTitle("What's New")
-        install_fit(self, 560, 520, 360, 280)
+        install_fit(self, 560, 700, 360, 280)
         lay = QVBoxLayout(self)
+        try:
+            import base64
+            import welcome_bear
+            from PySide6.QtGui import QPixmap
+            pix = QPixmap()
+            pix.loadFromData(base64.b64decode(welcome_bear.DATA))
+            art = QLabel()
+            art.setAlignment(Qt.AlignCenter)
+            art.setPixmap(pix.scaledToWidth(360, Qt.SmoothTransformation))
+            lay.addWidget(art)
+        except Exception:
+            pass      # a bad art file must not stop What's New
         self.status = QLabel("Loading release notes\u2026")
         lay.addWidget(self.status)
         self.busy = QProgressBar()
@@ -113,14 +125,11 @@ class WhatsNewDialog(QDialog):
         btns = QDialogButtonBox(QDialogButtonBox.Close)
         btns.rejected.connect(self.reject)
         lay.addWidget(btns)
-        # Parentless worker kept in the registry: closing the dialog while the
-        # request is still running must not destroy a running QThread.
-        w = _ApiFetchWorker(api.changelog)
-        _COMPONENT_WORKERS.add(w)
-        w.result.connect(self._show, Qt.QueuedConnection)
-        w.error.connect(self._fail, Qt.QueuedConnection)
-        w.finished.connect(lambda w=w: _COMPONENT_WORKERS.discard(w))
-        w.start()
+        # The same detailed list as the welcome screen, so it works offline too.
+        import changelog_data
+        self.view.setMarkdown(changelog_data.markdown())
+        self.status.hide()
+        self.busy.hide()
 
     def _show(self, payload):
         self.busy.setVisible(False)

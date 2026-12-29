@@ -972,7 +972,7 @@ class MainWindow(QMainWindow):
         self.update_btn.clicked.connect(self._on_update_badge)
         status.addPermanentWidget(self.update_btn)
         status.addPermanentWidget(self.diskspace_label)
-        self.version_label = QLabel(f"v{DISPLAY_VERSION} · PySide6 · Flask API")
+        self.version_label = QLabel(f"v{DISPLAY_VERSION}")
         status.addPermanentWidget(self.version_label)
         self.setStatusBar(status)
         import gui_extras, gui_v15
@@ -982,6 +982,7 @@ class MainWindow(QMainWindow):
         menu = self.menuBar()
         menu.setNativeMenuBar(False)
         f = menu.addMenu("File")
+        a = QAction("What's New\u2026", self); a.triggered.connect(self.show_whats_new); f.addAction(a)
         a = QAction("Add URL…", self); a.triggered.connect(self.add_download); f.addAction(a)
         a = QAction("Batch add…", self); a.triggered.connect(self.add_batch); f.addAction(a)
         a = QAction("Add playlist…", self); a.triggered.connect(self.add_playlist); f.addAction(a)
@@ -1010,7 +1011,6 @@ class MainWindow(QMainWindow):
         a = QAction("Trim UI memory", self); a.triggered.connect(lambda: self.trim_ui_memory()); tm.addAction(a)
         tm = t.addMenu("App")
         a = QAction("Toggle handheld shell", self); a.setShortcut("Ctrl+Shift+S"); a.triggered.connect(self.toggle_shell); tm.addAction(a)
-        a = QAction("What's New\u2026", self); a.triggered.connect(self.show_whats_new); tm.addAction(a)
         a = QAction("Copy diagnostics", self); a.triggered.connect(self.copy_diagnostics); tm.addAction(a)
         a = QAction("About Video Grabber…", self); a.triggered.connect(self.show_about); tm.addAction(a)
         a = QAction("Restart in Recovery Mode…", self); a.triggered.connect(self._restart_in_recovery); tm.addAction(a)
@@ -1681,8 +1681,9 @@ class MainWindow(QMainWindow):
 
         # Read the widgets here, on the GUI thread. A search or a Site/Date
         # filter needs every row, not just the newest page.
-        everything = bool(self.search.text().strip() or self.site_box.currentData()
-                          or self.date_box.currentData() is not None)
+        # Always every row: the sidebar counts and the list are built from this,
+        # so the newest-100 page hid older downloads.
+        everything = True
 
         def fetch():
             return self.api.jobs(everything=everything), load_settings()

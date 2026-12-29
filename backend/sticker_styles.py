@@ -1,8 +1,8 @@
 """Extra sticker borders, drawn on top of sticker_art.render."""
-from PIL import Image
+from PIL import Image, ImageFilter
 from sticker_art import render
 
-STYLES = ("classic", "double", "holographic", "polaroid")
+STYLES = ("classic", "double", "holographic", "polaroid", "comic", "gold", "neon", "no border")
 
 
 def styled(cut, look):
@@ -14,6 +14,23 @@ def styled(cut, look):
         frame = Image.new("RGBA", (cut.width + side * 2, cut.height + side * 5), "#f7f4ec")
         frame.alpha_composite(cut, (side, side))
         return frame
+    if style == "no border":
+        look["outline"] = 0
+    if style == "comic":
+        inner = render(cut, **dict(look, outline=6, color="#ffffff"))
+        return render(inner, outline=6, color="#111111")
+    if style == "gold":
+        out = render(cut, **dict(look, color="#e8b84a"))
+        return render(out, outline=3, color="#7a5612")
+    if style == "neon":
+        pad = 18
+        base = Image.new("RGBA", (cut.width + pad * 2, cut.height + pad * 2))
+        base.alpha_composite(cut, (pad, pad))
+        glow = Image.new("RGBA", base.size, "#39f0ff")
+        glow.putalpha(base.getchannel("A").filter(ImageFilter.MaxFilter(9))
+                      .filter(ImageFilter.GaussianBlur(6)))
+        glow.alpha_composite(base)
+        return glow
     out = render(cut, **look)
     if style == "double":
         out = render(out, outline=5, color="#1a1a1a")

@@ -58,7 +58,7 @@ def install_extras(win):
         except Exception as e:
             log(f"look: {e}")
 
-    menu = win.menuBar().addMenu("Look")
+    menu = win.menuBar().addMenu("View")
     for name in SIZES:
         menu.addAction(name).triggered.connect(lambda _=False, n=name: card_size(n))
     tools = menu.addMenu("Toolbar buttons")

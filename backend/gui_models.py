@@ -150,6 +150,7 @@ class DownloadModel(QAbstractTableModel):
                 status = retry
             else:
                 status = failure_label(j) or status
+            status = status[:1].upper() + status[1:]
             if col == 7:
                 eta = _eta_seconds(j)
                 return _fmt_duration(eta) if eta is not None else ""

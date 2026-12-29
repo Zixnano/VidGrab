@@ -611,6 +611,9 @@ class SettingsDialog(QDialog):
         prl.addRow(copy_btn)
         tabs.addTab(pr, "Pairing")
 
+        import gui_more
+        gui_more.add_pages(self, tabs, gl)
+
         tabs.build_index()
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self._save)
@@ -865,8 +868,8 @@ class SettingsDialog(QDialog):
                     if sl is None:
                         lines.append("streamlink: not installed (only needed for live "
                                      "streams like Twitch; other downloads use yt-dlp). "
-                                     "To add it: pip install streamlink, or install it "
-                                     "from streamlink.github.io, then press Check again.")
+                                     "Your app does not need it for anything else. To add it, "
+                                     "use the newest setup zip from the GitHub releases page.")
                         continue
                     r = _sp.run(sl + ["--version"],
                                 capture_output=True, text=True, timeout=15,

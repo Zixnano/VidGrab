@@ -1,6 +1,6 @@
 @echo off
 setlocal enabledelayedexpansion
-cd /d "%~dp0..\"
+cd /d "%~dp0"
 
 git rev-parse --is-inside-work-tree >nul 2>&1
 if errorlevel 1 (
@@ -29,6 +29,13 @@ for /f "delims=" %%f in ('git ls-files "*.pyc"') do (
     git rm --cached -q -- "%%f"
 )
 
+rem --- Every push gets a detailed changelog entry ---------------------------
+python backend\add_change.py
+if errorlevel 1 (
+    pause
+    exit /b 1
+)
+
 git add -A
 
 git diff --cached --quiet
@@ -54,7 +61,7 @@ echo.
 echo Pulling latest changes (rebase)...
 git pull --rebase origin main
 if errorlevel 1 (
-    echo Pull failed - resolve conflicts, then: git rebase --continue, and re-run tools\push.bat
+    echo Pull failed - resolve conflicts, then: git rebase --continue, and re-run push.bat
     pause
     exit /b 1
 )

@@ -84,7 +84,7 @@ class CardDelegate(QStyledItemDelegate):
         p.setPen(text)
         p.drawText(line, Qt.AlignLeft | Qt.AlignVCenter,
                    option.fontMetrics.elidedText(name, Qt.ElideMiddle, line.width()))
-        status = str(job.get("status") or "")
+        status = str(job.get("status") or "").capitalize()
         total, done = job.get("size_total") or 0, job.get("size_done") or 0
         if status == "downloading" and total:
             status = f"downloading {min(100, int(100 * done / total))}%"
@@ -152,6 +152,7 @@ class CardsView(GridView):
     """Tall cards in one row. Drag or use the wheel to swipe sideways."""
     def __init__(self, win):
         super().__init__(win)
+        self.setMinimumHeight(300)      # small windows must not squash the cards
         self.setFlow(QListView.LeftToRight)
         self.setWrapping(False)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
@@ -257,9 +258,13 @@ def _add_extras(win):
     import gui_look
     gui_look.install_extras(win)
 
+def _add_topbar(win):
+    import gui_topbar
+    gui_topbar.install_topbar(win)
+
 def install(win):
     started, failed = time.perf_counter(), []
-    for part in (_add_views, _add_menus, _add_welcome, _add_tools, _add_extras):     # one failing must not hide the other
+    for part in (_add_views, _add_menus, _add_welcome, _add_tools, _add_extras, _add_topbar):     # one failing must not hide the other
         try:
             part(win)
         except Exception as e:
