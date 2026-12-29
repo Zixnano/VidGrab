@@ -34,8 +34,8 @@ class _BottomPane(QWidget):
         return QSize(0, self.MIN_H)
 
 
-class DownloadTable(QTableView):
-    """The downloads table, with Windows-Explorer style mouse behaviour.
+class DragSelect:
+    """Shared by the list, grid and card views: the downloads get Windows-Explorer style mouse behaviour.
 
     A plain press never changes the selection on its own, so a box drag can
     start on any unselected row or empty space, even in a table that fills
@@ -56,10 +56,7 @@ class DownloadTable(QTableView):
     refreshes every second and rows can move before the drag starts."""
     DRAG_THRESHOLD = 5   # pixels
     EDGE_SCROLL_MS = 50  # box drag: auto-scroll tick while the cursor is outside the table
-    boxFinished = Signal()   # a box drag ended; the host refreshes the details panel
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def _init_drag(self):
         self._press_pos = None      # left-press position (viewport coords); None = no press tracked
         self._press_kind = None     # "file" (may drag files out) or "band" (box select)
         self._press_id = None       # job id under a "file" press
@@ -399,6 +396,15 @@ class DownloadTable(QTableView):
             pass
         self._band_end()
         self.viewport().update()
+
+
+class DownloadTable(DragSelect, QTableView):
+    """The downloads table (List view)."""
+    boxFinished = Signal()   # a box drag ended; the host refreshes the details panel
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._init_drag()
 
 
 _LIVE_DRAG_OBJECTS = set()   # COM objects (and their callbacks) stay alive until the last Release

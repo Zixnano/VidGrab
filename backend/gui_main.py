@@ -928,7 +928,9 @@ class MainWindow(QMainWindow):
         # While a box drag is live the selection changes on every mouse move;
         # the details panel waits for boxFinished instead of flickering.
         self.table.selectionModel().selectionChanged.connect(
-            lambda *_: None if self.table.live_selecting else self._update_details())
+            lambda *_: None if any(getattr(v, "live_selecting", False) for v in (
+                self.table, getattr(self, "grid_view", None), getattr(self, "cards_view", None)))
+            else self._update_details())
         self.table.boxFinished.connect(self._update_details)
         self._clip_last = ""
         QApplication.clipboard().dataChanged.connect(self._on_clipboard_changed)

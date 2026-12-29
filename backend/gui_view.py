@@ -1,15 +1,19 @@
 """Top-bar menus for the newer features, and the List / Grid / Cards views of the downloads."""
 import json, queue, threading, time
 from pathlib import Path
-from PySide6.QtCore import Qt, QSize, QRect, QTimer
+from PySide6.QtCore import Qt, QSize, QRect, QTimer, QPoint, Signal, QItemSelectionModel
 from PySide6.QtGui import QPainter, QPixmap, QColor, QPalette, QShortcut, QKeySequence
 from PySide6.QtWidgets import (QListView, QStackedWidget, QStyledItemDelegate, QStyle, QToolButton,
-                               QAbstractItemView, QButtonGroup, QWidget, QHBoxLayout, QVBoxLayout,
-                               QScroller)
+                               QAbstractItemView, QButtonGroup, QWidget, QHBoxLayout, QVBoxLayout)
 import settings, gui_stickers, gui_v15, gui_vault
 from logging_setup import log
+from gui_table import DragSelect
 
 CARD = QSize(184, 156)
+
+def tick_rect(cell):
+    """The select circle in a card's top left corner."""
+    return QRect(cell.x() + 13, cell.y() + 13, 22, 22)
 
 class Thumbs:
     """Makes thumbnails one at a time off the UI thread and remembers them."""
@@ -91,22 +95,35 @@ class CardDelegate(QStyledItemDelegate):
         muted = QColor(text); muted.setAlpha(150)
         p.setPen(QColor("#ff6b6b") if job.get("status") == "error" else muted)
         p.drawText(line.translated(0, 19), Qt.AlignLeft | Qt.AlignVCenter, status)
+        view = self.parent()
+        if getattr(view, "ticks", False) and (selected or option.state & QStyle.State_MouseOver
+                                              or view.selectionModel().hasSelection()):
+            ring = tick_rect(option.rect)
+            p.setPen(accent)
+            p.setBrush(accent if selected else pal.color(QPalette.Base))
+            p.drawEllipse(ring)
+            if selected:
+                p.setPen(pal.color(QPalette.HighlightedText))
+                p.drawText(ring, Qt.AlignCenter, "\u2713")
         p.restore()
 
-class GridView(QListView):
+class GridView(DragSelect, QListView):
     """Cards over the same model and selection as the table, so the toolbar,
     details panel and right-click menu work the same in both views."""
+    boxFinished = Signal()
+
     def __init__(self, win):
         super().__init__()
         self.win, self.thumbs = win, Thumbs()
         self.setModel(win.model)
         self.setSelectionModel(win.table.selectionModel())
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._init_drag()      # box select and file drag, as in List view
         self.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.setViewMode(QListView.IconMode)
         self.setResizeMode(QListView.Adjust)
         self.setMovement(QListView.Static)
+        self.setDragDropMode(QAbstractItemView.DragOnly)   # after setMovement, which resets it
         self.setUniformItemSizes(True)
         self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         # Always on, so the width does not change when rows start to overflow.
@@ -124,6 +141,22 @@ class GridView(QListView):
         self.timer = QTimer(self)
         self.timer.timeout.connect(lambda: self.thumbs.collect() and self.viewport().update())
         self.timer.start(250)
+
+    def _scroll_offset(self):
+        return self.horizontalOffset(), self.verticalOffset()
+
+    def _band_rows(self):
+        """Cards the box touches."""
+        if self._rb_origin is None or self._rb_last is None:
+            return set()
+        ox, oy = self._scroll_offset()
+        rect = QRect(QPoint(*self._rb_origin),
+                     QPoint(self._rb_last.x() + ox, self._rb_last.y() + oy)).normalized()
+        model = self.model()
+        return {r for r in range(model.rowCount())
+                if not self.isRowHidden(r)
+                and self.visualRect(model.index(r, 0)).translated(ox, oy)
+                        .adjusted(5, 5, -5, -5).intersects(rect)}
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -149,7 +182,10 @@ class GridView(QListView):
             p.drawText(self.viewport().rect(), Qt.AlignCenter, "Nothing to show here.")
 
 class CardsView(GridView):
-    """Tall cards in one row. Drag or use the wheel to swipe sideways."""
+    """Tall cards in one row. Drag or use the wheel to swipe sideways.
+    To pick several: click the circles (or drag across them), Ctrl/Shift+Click,
+    or Ctrl+drag a box. Dragging a selected card carries the files out."""
+    ticks = True
     def __init__(self, win):
         super().__init__(win)
         self.setMinimumHeight(300)      # small windows must not squash the cards
@@ -158,9 +194,95 @@ class CardsView(GridView):
         self.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setDragEnabled(False)
         self.setMinimumHeight(180)
-        QScroller.grabGesture(self.viewport(), QScroller.LeftMouseButtonGesture)
+        self._swipe = self._paint = None
+        self._speed = 0.0
+        self._glide = QTimer(self)
+        self._glide.setInterval(16)
+        self._glide.timeout.connect(self._coast)
+
+    def mousePressEvent(self, e):
+        self._glide.stop()
+        self._swipe = self._paint = None
+        pos = e.position().toPoint()
+        index = self.indexAt(pos)
+        if e.button() != Qt.LeftButton:
+            return super().mousePressEvent(e)
+        if index.isValid() and tick_rect(self.visualRect(index)).contains(pos):
+            self._reset_press()
+            self._paint = not self.selectionModel().isRowSelected(index.row(), index.parent())
+            self._tick(pos)
+            return e.accept()
+        held = (index.isValid() and self.win.model.items[index.row()].get("status") == "done"
+                and self.selectionModel().isRowSelected(index.row(), index.parent()))
+        if held or e.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier):
+            return super().mousePressEvent(e)
+        self._swipe = {"press": e.clone(), "x": pos.x(), "last": pos.x(),
+                       "from": self.horizontalScrollBar().value(), "moved": False,
+                       "at": time.monotonic()}
+        self._speed = 0.0
+        e.accept()
+
+    def mouseMoveEvent(self, e):
+        pos = e.position().toPoint()
+        if self._paint is not None:
+            self._tick(pos)
+            return e.accept()
+        s = self._swipe
+        if s is None:
+            return super().mouseMoveEvent(e)
+        if not s["moved"] and abs(pos.x() - s["x"]) < self.DRAG_THRESHOLD:
+            return
+        s["moved"] = True
+        self.horizontalScrollBar().setValue(s["from"] - (pos.x() - s["x"]))
+        now = time.monotonic()
+        speed = (s["last"] - pos.x()) * 0.016 / max(now - s["at"], 0.008)
+        self._speed = max(-40.0, min(40.0, speed))     # a flick, not a jump to the end
+        s["last"], s["at"] = pos.x(), now
+        e.accept()
+
+    def mouseReleaseEvent(self, e):
+        s, self._swipe = self._swipe, None
+        if self._paint is not None:
+            self._paint = None
+            self.boxFinished.emit()
+            return e.accept()
+        if s is not None:
+            if not s["moved"]:            # it was only a click
+                super().mousePressEvent(s["press"])
+                return super().mouseReleaseEvent(e)
+            if time.monotonic() - s["at"] < 0.1 and getattr(self.win, "animations_enabled", True):
+                self._glide.start()       # flicked: keep sliding
+            return e.accept()
+        super().mouseReleaseEvent(e)
+
+    def _tick(self, pos):
+        """Select (or clear) the card under the mouse while painting circles."""
+        index = self.indexAt(pos)
+        if index.isValid():
+            sm = self.selectionModel()
+            flag = QItemSelectionModel.Select if self._paint else QItemSelectionModel.Deselect
+            sm.select(index, flag | QItemSelectionModel.Rows)
+            self.viewport().update()
+
+    def _coast(self):
+        bar = self.horizontalScrollBar()
+        before = bar.value()
+        bar.setValue(before + round(self._speed))
+        self._speed *= 0.92
+        if abs(self._speed) < 1 or bar.value() == before:
+            self._glide.stop()
+
+    def _edge_scroll(self):
+        """A box held past the left or right edge scrolls the row."""
+        if self._rb_last is None or self._press_kind != "band":
+            self._edge_timer.stop()
+            return
+        bar, x = self.horizontalScrollBar(), self._rb_last.x()
+        step = -30 if x < 0 else 30 if x > self.viewport().width() else 0
+        if step:
+            bar.setValue(bar.value() + step)
+            self._live_box_select()
 
     def fit_cards(self):
         height = self.viewport().height() - 4
@@ -172,6 +294,7 @@ class CardsView(GridView):
             self.setGridSize(cell)
 
     def wheelEvent(self, e):
+        self._glide.stop()
         delta = e.angleDelta().y() or e.angleDelta().x()
         bar = self.horizontalScrollBar()
         bar.setValue(bar.value() - delta)
@@ -202,6 +325,8 @@ def _add_views(win):
     stack.addWidget(grid)
     stack.addWidget(cards)
     win.view_stack, win.grid_view, win.cards_view = stack, grid, cards
+    for view in (grid, cards):
+        view.boxFinished.connect(win._update_details)
     group, buttons = QButtonGroup(win), []
 
     def show(mode):

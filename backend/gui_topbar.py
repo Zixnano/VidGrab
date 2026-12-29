@@ -2,9 +2,10 @@
 import json
 import threading
 
-from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtGui import QCursor
-from PySide6.QtWidgets import QApplication, QMenu, QToolButton
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer
+from PySide6.QtGui import QColor, QCursor, QPainter, QPalette
+from PySide6.QtWidgets import (QApplication, QLineEdit, QListWidget, QListWidgetItem, QMenu, QToolButton,
+                               QVBoxLayout, QWidget, QWidgetAction)
 
 import settings
 from logging_setup import log
@@ -53,17 +54,67 @@ class FilterButton(QToolButton):
         sites = list(self.sites)
         self._load_sites()      # ready for the next time it opens
         chosen = box.currentData() or ""
-        for site in [""] + sorted(set(sites) | ({chosen} - {""})):
-            a = m.addAction(site or "All sites")
-            a.setCheckable(True)
-            a.setChecked(site == chosen)
-            a.triggered.connect(lambda _=False, s=site: self._pick_site(s))
+        self._add_site_list(sorted(set(sites) | ({chosen} - {""})), chosen)
         m.addSection("Date")
         for i in range(date.count()):
             a = m.addAction(date.itemText(i))
             a.setCheckable(True)
             a.setChecked(i == date.currentIndex())
             a.triggered.connect(lambda _=False, n=i: date.setCurrentIndex(n))
+
+    def _add_site_list(self, sites, chosen):
+        """A search box over a short scrolling list. One menu row per site made
+        the menu spread into columns across the whole screen."""
+        m = self.menu_
+        panel = QWidget(m)
+        column = QVBoxLayout(panel)
+        column.setContentsMargins(8, 4, 8, 4)
+        search = QLineEdit(panel)
+        search.setPlaceholderText("Find a site\u2026")
+        search.setClearButtonEnabled(True)
+        rows = QListWidget(panel)
+        rows.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        rows.setTextElideMode(Qt.ElideMiddle)
+        rows.setUniformItemSizes(True)
+        for site in [""] + sites:
+            item = QListWidgetItem(("\u2713  " if site == chosen else "     ") + (site or "All sites"))
+            item.setData(Qt.UserRole, site)
+            item.setToolTip(site)
+            rows.addItem(item)
+            if site == chosen:
+                rows.setCurrentItem(item)
+        row = max(rows.sizeHintForRow(0), 20)
+        rows.setFixedSize(280, row * min(rows.count(), 10) + 2 * rows.frameWidth() + 4)
+        column.addWidget(search)
+        column.addWidget(rows)
+
+        def pick(item):
+            m.close()
+            self._pick_site(item.data(Qt.UserRole))
+
+        def narrow(text):
+            text = text.strip().lower()
+            for i in range(rows.count()):
+                item = rows.item(i)
+                item.setHidden(bool(text) and text not in item.data(Qt.UserRole).lower())
+
+        def first_match():
+            for i in range(rows.count()):
+                if not rows.item(i).isHidden():
+                    return pick(rows.item(i))
+
+        search.textChanged.connect(narrow)
+        search.returnPressed.connect(first_match)
+        rows.itemClicked.connect(pick)
+        action = QWidgetAction(m)
+        action.setDefaultWidget(panel)
+        m.addAction(action)
+
+        def ready():
+            search.setFocus()
+            if rows.currentItem():
+                rows.scrollToItem(rows.currentItem())
+        QTimer.singleShot(0, search, ready)
 
 
 class MenuDrag(QObject):
@@ -72,6 +123,7 @@ class MenuDrag(QObject):
     def __init__(self, bar):
         super().__init__(bar)
         self.bar, self.held, self.start = bar, None, None
+        self.strip = None
         self.path = settings.HOME / "menu_order.json"
         self.restore()
         QApplication.instance().installEventFilter(self)
@@ -94,14 +146,11 @@ class MenuDrag(QObject):
             self.bar.removeAction(a)
             self.bar.addAction(a)
 
-    def move(self, held, target):
-        acts = self.bar.actions()
-        if held is target or held not in acts or target not in acts:
-            return
-        to = acts.index(target)
-        self.bar.removeAction(held)
-        rest = self.bar.actions()
-        self.bar.insertAction(rest[to] if to < len(rest) else None, held)
+    def apply(self, acts):
+        """Put the menus in this order and remember it."""
+        for a in acts:
+            self.bar.removeAction(a)
+            self.bar.addAction(a)
         try:
             self.path.write_text(json.dumps(self.order()), encoding="utf-8")
         except OSError as e:
@@ -114,20 +163,126 @@ class MenuDrag(QObject):
         # Watched app-wide: an open menu takes the mouse away from the bar.
         kind = event.type()
         if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
-            self.held = self._under(event)
-            self.start = event.globalPosition().toPoint()
-        elif kind == QEvent.MouseButtonRelease and self.held is not None:
-            held, self.held = self.held, None
-            if (event.globalPosition().toPoint() - self.start).manhattanLength() < 12:
-                return False
-            target = self._under(event)
-            if target is not None and target is not held:
+            if self.strip is None:
+                self.held = self._under(event)
+                self.start = event.globalPosition().toPoint()
+        elif kind == QEvent.MouseMove and self.held is not None:
+            if not event.buttons() & Qt.LeftButton:
+                if self.strip is None:
+                    self.held = None
+                    return False
+            at = event.globalPosition().toPoint()
+            if self.strip is None:
+                if abs(at.x() - self.start.x()) < 12:
+                    return False
                 popup = QApplication.activePopupWidget()
                 if popup is not None:
                     popup.close()
-                self.move(held, target)
+                self.bar.setActiveAction(None)
+                self.strip = DragStrip(self, self.held, self.start)
+            self.strip.drag_to(at)
+            return True
+        elif kind == QEvent.MouseButtonRelease and self.held is not None:
+            self.held = None
+            if self.strip is not None:
+                self.strip.drop()
                 return True
         return False
+
+
+class DragStrip(QWidget):
+    """Lies over the menu bar during a drag: the held menu follows the mouse and
+    the others slide out of its way."""
+
+    def __init__(self, owner, held, start):
+        bar = owner.bar
+        super().__init__(bar)
+        self.owner, self.held, self.dropping = owner, held, False
+        self.acts = [a for a in bar.actions() if a.isVisible()]
+        rects = [bar.actionGeometry(a) for a in self.acts]
+        whole = bar.grab()
+        ratio = whole.devicePixelRatio()
+        self.pix = {a: whole.copy(int(r.x() * ratio), int(r.y() * ratio),
+                                  int(r.width() * ratio), int(r.height() * ratio))
+                    for a, r in zip(self.acts, rects)}
+        for p in self.pix.values():
+            p.setDevicePixelRatio(ratio)
+        self.back = whole.toImage().pixelColor(whole.width() - 3, whole.height() // 2)
+        self.widths = {a: r.width() for a, r in zip(self.acts, rects)}
+        self.left, self.top, self.high = rects[0].x(), rects[0].y(), rects[0].height()
+        self.gap = rects[1].x() - rects[0].x() - rects[0].width() if len(rects) > 1 else 0
+        self.x = {a: float(r.x()) for a, r in zip(self.acts, rects)}
+        self.grip = bar.mapFromGlobal(start).x() - self.x[held]
+        self.smooth = getattr(bar.window(), "animations_enabled", True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setGeometry(bar.rect())
+        self.tick = QTimer(self)
+        self.tick.timeout.connect(self._step)
+        self.tick.start(15)
+        self.show()
+        self.raise_()
+
+    def _slots(self):
+        at, out = self.left, {}
+        for a in self.acts:
+            out[a] = at
+            at += self.widths[a] + self.gap
+        return out
+
+    def drag_to(self, global_pos):
+        x = self.owner.bar.mapFromGlobal(global_pos).x() - self.grip
+        x = max(0, min(x, self.width() - self.widths[self.held]))
+        self.x[self.held] = float(x)
+        middle = x + self.widths[self.held] / 2
+        others = [a for a in self.acts if a is not self.held]
+        slots = self._slots()
+        index = self.acts.index(self.held)
+        while index < len(others) and middle > slots[others[index]] + self.widths[others[index]] / 2:
+            index += 1
+            self.acts = others[:index] + [self.held] + others[index:]
+            slots = self._slots()
+        while index > 0 and middle < slots[others[index - 1]] + self.widths[others[index - 1]] / 2:
+            index -= 1
+            self.acts = others[:index] + [self.held] + others[index:]
+            slots = self._slots()
+        self.update()
+
+    def drop(self):
+        self.dropping = True
+
+    def _step(self):
+        moving = False
+        for a, target in self._slots().items():
+            if a is self.held and not self.dropping:
+                continue
+            gap = target - self.x[a]
+            if self.smooth and abs(gap) > 0.6:
+                self.x[a] += gap * 0.25
+                moving = True
+            else:
+                self.x[a] = float(target)
+        self.update()
+        if self.dropping and not moving:
+            self.tick.stop()
+            self.owner.apply(self.acts)
+            self.owner.strip = None
+            self.hide()
+            self.deleteLater()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.fillRect(self.rect(), self.back)
+        for a in self.acts:
+            if a is not self.held:
+                p.drawPixmap(QPoint(round(self.x[a]), self.top), self.pix[a])
+        lifted = QRect(round(self.x[self.held]), self.top, self.widths[self.held], self.high)
+        accent = self.palette().color(QPalette.Highlight)
+        fill = QColor(accent)
+        fill.setAlpha(60)
+        p.drawPixmap(lifted.topLeft(), self.pix[self.held])
+        p.setPen(accent)
+        p.setBrush(fill)
+        p.drawRoundedRect(lifted.adjusted(0, 0, -1, -1), 5, 5)
 
 
 def customize_shell(win):
