@@ -2642,6 +2642,9 @@ def launch_gui(new_job_hook=None, home_dir=None, show_dialog_hook=None):
             f"{backend_home}; using settings.HOME")
     gui_common.HOME = backend_home
     gui_common.CONFIG_PATH = backend_home / "settings.json"
+    # No Windows file dialogs anywhere: they run Explorer add-ons inside this
+    # process, which can take the whole app down.
+    QApplication.setAttribute(Qt.AA_DontUseNativeDialogs, True)
     _app = QApplication.instance() or QApplication(sys.argv)
     from gui_style import build_qss
     _sync_palette(load_settings())

@@ -1013,8 +1013,13 @@ class SettingsDialog(QDialog):
             old = (load_settings().get("theme_tokens") or {})
             # the server merges dicts key by key: "" clears a color that was dropped
             send = {k: toks.get(k, "") for k in set(old) | set(toks) if k != "accent"}
-            self.api.save_settings({"theme_preset": preset, "accent": accent,
-                                    "theme_tokens": send})
+            try:
+                self.api.save_settings({"theme_preset": preset, "accent": accent,
+                                        "theme_tokens": send})
+            except Exception as e:      # the engine closes after Save, so say it here
+                QMessageBox.warning(self, "Theme not applied",
+                                    f"The theme file was saved but could not be applied:\n{e}")
+                return
         try:
             pg._preset, pg._accent, pg._ov = preset, accent, toks
             for k, tile in pg._tiles.items():

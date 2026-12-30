@@ -12,11 +12,13 @@ Pillow is optional. With it, colors come from Pillow's quantizer; without it
 the same step runs on Qt's own image reader and a built-in median cut, so the
 drop zone always works.
 
-The image step: drop an image on the zone at the top (or click it to browse).
-The dialog shows a thumbnail and the extracted swatches, and waits. The theme
-only changes when you press Fill chips (smart: if the image has no strong
-accent color, a complementary one is generated) or Scramble (shuffles the
-colors across the chips). Undo steps back one Fill or Scramble.
+The image step: drop an image on the zone at the top, click it to browse, or
+paste one. The chips fill from it straight away (smart: if the image has no
+strong accent color, a complementary one is generated). Refill repeats that,
+Scramble shuffles the colors across the chips, Undo steps back once.
+Save Theme writes the file, applies it and closes the dialog.
+Browsing uses gui_image_picker, never the Windows file dialog, which could
+crash the app in folders with many images.
 """
 import json
 import random
@@ -24,13 +26,15 @@ import re
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QImageReader, QPainter, QPixmap
+from PySide6.QtGui import QColor, QImage, QImageReader, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QColorDialog, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
+    QApplication, QColorDialog, QComboBox, QDialog, QFrame, QGridLayout,
     QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 
+import gui_common
 from gui_fit import install_fit
+from gui_image_picker import pick_image, safe_copy
 from gui_theme_page import ThemePage, _load_theme_file
 from palette import PRESET_NAMES, THEME_PRESETS, contrast, luminance, resolve_palette
 
@@ -89,13 +93,6 @@ def _image_exts():
 
 
 IMAGE_EXTS = _image_exts()
-# The Browse dialog only lists real photo formats. The full IMAGE_EXTS list
-# (PDF, PSD, EPS, DDS, HDF, WMF ...) made the Windows file dialog run the
-# shell thumbnail handlers for those types, in this process, while you scroll
-# the folder. "All files" is still there for anything else, and drag and drop
-# accepts every type in IMAGE_EXTS.
-PICKER_EXTS = tuple(e for e in (".png", ".jpg", ".jpeg", ".jfif", ".webp", ".bmp",
-                                ".gif", ".tif", ".tiff", ".ico") if e in IMAGE_EXTS)
 THUMB_MAX = 480                        # longest side the preview ever decodes
 
 
@@ -405,7 +402,7 @@ class ImageDropZone(QFrame):
             if not u.isLocalFile():
                 continue
             f = u.toLocalFile()
-            if f.lower().endswith(IMAGE_EXTS) or QImageReader(f).canRead():
+            if f.lower().endswith(IMAGE_EXTS):
                 return f
         return None
 
@@ -527,20 +524,19 @@ class ThemeEngineDialog(QDialog):
         root = QVBoxLayout(self)
 
         hint = QLabel(f"Starting from {PRESET_NAMES[self._preset]}. Changes show in the app as "
-                      "you make them. Save writes a theme file and applies it. If you close "
+                      "you make them. Save writes a theme file, applies it and closes. If you close "
                       "with changes that are not applied, you are asked first.")
         hint.setObjectName("CardHint")
         hint.setWordWrap(True)
         root.addWidget(hint)
 
-        # Image step: a drop zone, then Fill chips. Dropping only previews;
-        # the theme changes when Fill chips is pressed.
+        # Image step: drop, browse or paste; the chips fill at once.
         self.drop = ImageDropZone()
         self.drop.imageChosen.connect(self._load_image_path)
         self.drop.clicked.connect(self._load_image)
         root.addWidget(self.drop)
         img_row = QHBoxLayout()
-        self.fill_btn = QPushButton("Fill chips")
+        self.fill_btn = QPushButton("Refill")
         self.fill_btn.setEnabled(False)
         self.fill_btn.setToolTip("Use the image's colors. If the image has no strong accent "
                                  "color, a complementary one is generated.")
@@ -557,7 +553,11 @@ class ThemeEngineDialog(QDialog):
         self.fix_btn.setToolTip("Adjust text, muted text and accent so they meet WCAG AA "
                                 "(4.5:1 for text, 3:1 for the accent). Backgrounds are kept.")
         self.fix_btn.clicked.connect(self._fix_contrast)
-        for b in (self.fill_btn, self.scramble_btn, self.fix_btn, self.undo_btn):
+        self.paste_btn = QPushButton("Paste image")
+        self.paste_btn.setToolTip("Use a copied picture or image file (Ctrl+V).")
+        self.paste_btn.clicked.connect(self._paste_image)
+        QShortcut(QKeySequence.Paste, self, activated=self._paste_image)
+        for b in (self.paste_btn, self.fill_btn, self.scramble_btn, self.fix_btn, self.undo_btn):
             img_row.addWidget(b)
         img_row.addStretch(1)
         root.addLayout(img_row)
@@ -584,6 +584,10 @@ class ThemeEngineDialog(QDialog):
         self.load_theme_btn.clicked.connect(self._load_selected)
         load_row.addWidget(self.load_combo, 1)
         load_row.addWidget(self.load_theme_btn)
+        self.delete_btn = QPushButton("Delete")
+        self.delete_btn.setToolTip("Delete the selected theme file.")
+        self.delete_btn.clicked.connect(self._delete_selected)
+        load_row.addWidget(self.delete_btn)
         root.addLayout(load_row)
 
         # Save: name it, then write HOME/themes/<name>.json.
@@ -596,7 +600,7 @@ class ThemeEngineDialog(QDialog):
         self.name_edit.returnPressed.connect(self._save)
         self.save_btn = QPushButton("Save Theme")
         self.save_btn.clicked.connect(self._save)
-        self.save_btn.setToolTip("Write the theme file and apply it to the app.")
+        self.save_btn.setToolTip("Write the theme file, apply it and close.")
         save_row.addWidget(self.name_edit, 1)
         save_row.addWidget(self.save_btn)
         root.addLayout(save_row)
@@ -742,17 +746,29 @@ class ThemeEngineDialog(QDialog):
 
     def _load_image(self):
         """Browse (the drop zone was clicked)."""
-        path, _ = QFileDialog.getOpenFileName(self, "Pick an image", "",
-                                              "Images (" + " ".join("*" + e for e in PICKER_EXTS)
-                                              + ");;All files (*)")
+        path = pick_image(self)
         if path:
             self._load_image_path(path)
 
+    def _paste_image(self):
+        md = QApplication.clipboard().mimeData()
+        path = ImageDropZone._dropped_image(md)         # a copied image file
+        if not path and md.hasImage():
+            img = QImage(md.imageData())
+            target = Path(gui_common.HOME) / "pasted_image.png"
+            if not img.isNull() and img.save(str(target), "PNG"):
+                path = str(target)
+        if path:
+            self._load_image_path(path)
+        else:
+            self.status.setText("There is no picture on the clipboard.")
+
     def _load_image_path(self, path):
-        """A dropped or browsed image: show the thumbnail and the swatches,
-        then wait. Nothing about the theme changes until Fill chips."""
+        """A dropped, browsed or pasted image: show the thumbnail and the
+        swatches, then fill the chips from it."""
         try:
-            colors = extract_colors(path)
+            copy = safe_copy(path)          # decoded outside the app
+            colors = extract_colors(copy)
         except Exception as e:      # also Pillow's DecompressionBombError and MemoryError
             QMessageBox.warning(self, "Image failed", f"Couldn't read that image:\n{e}")
             return
@@ -760,10 +776,11 @@ class ThemeEngineDialog(QDialog):
             QMessageBox.warning(self, "Image failed", "That image has too few colors to use.")
             return
         self._extracted = colors
-        self.drop.set_image(path)
+        self.drop.set_image(copy)
+        self.drop.setToolTip(f"{path}\nDrop another image to replace it.")
         self._show_swatches(colors)
         self.fill_btn.setEnabled(True)
-        self.status.setText(f"Loaded {Path(path).name}. Press Fill chips to use its colors.")
+        self._fill_from_image()
 
     def _apply_chips(self, mapping):
         """Set several chips at once (Fill chips, Scramble), remembering the
@@ -874,6 +891,7 @@ class ThemeEngineDialog(QDialog):
         if idx >= 0:
             self.load_combo.setCurrentIndex(idx)
         self.load_theme_btn.setEnabled(self.load_combo.count() > 0)
+        self.delete_btn.setEnabled(self.load_combo.count() > 0)
 
     @staticmethod
     def _display_name(raw, path):
@@ -899,6 +917,23 @@ class ThemeEngineDialog(QDialog):
         self._refresh_chips()
         self._schedule()
         self.status.setText(f"Loaded {Path(path).name}.")
+
+    def _delete_selected(self):
+        path = self.load_combo.currentData()
+        if not path:
+            return
+        name = self.load_combo.currentText()
+        if QMessageBox.question(self, "Delete theme",
+                                f"Delete the theme \u201c{name}\u201d?") != QMessageBox.Yes:
+            return
+        try:
+            Path(path).unlink()
+        except OSError as e:
+            QMessageBox.warning(self, "Delete failed", str(e))
+            return
+        self._scan_files()
+        self.themeSaved.emit(str(path))          # the host refreshes its list
+        self.status.setText(f"Deleted \u201c{name}\u201d.")
 
     def _save(self):
         display = self.name_edit.text().strip() or DEFAULT_NAME
@@ -927,4 +962,4 @@ class ThemeEngineDialog(QDialog):
         self._scan_files(select=str(target))      # new file shows in the dropdown, selected
         self.themeSaved.emit(str(target))
         self._apply_now()                         # Save = Apply: one click does both
-        self.status.setText(f"Saved \u201c{display}\u201d as {target.name} and applied it.")
+        self.accept()

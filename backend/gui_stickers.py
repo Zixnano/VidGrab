@@ -458,10 +458,11 @@ def sticker_menu(win, button=None):
         layer.sync()
         layer.update()
     elif picked is new:
-        path, _ = QFileDialog.getOpenFileName(win, "Make a sticker", "", "Pictures (*.png *.jpg *.jpeg *.webp *.gif *.bmp)")
+        from gui_image_picker import pick_image, safe_copy    # not the Windows dialog: it could crash the app
+        path = pick_image(win, "Make a sticker")
         if path:
             try:
-                layer.edit(layer.add(make_sticker(path)), new=True)
+                layer.edit(layer.add(make_sticker(safe_copy(path))), new=True)
             except Exception as e:
                 QMessageBox.warning(win, "Sticker", f"Could not use that picture:\n{e}")
     elif picked in lib:

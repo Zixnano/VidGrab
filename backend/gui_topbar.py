@@ -286,13 +286,9 @@ class DragStrip(QWidget):
 
 
 def customize_shell(win):
-    """Open Settings on the Theme page, where the shell colors are."""
-    from gui_main import SettingsDialog
-    dlg = SettingsDialog(win, win.api)
-    for i in range(dlg.nav.list.count()):
-        if dlg.nav.list.item(i).text() == "Theme":
-            dlg.nav.list.setCurrentRow(i)
-    dlg.exec()
+    """Open the Customize shell screen (gui_shell_dialog.py)."""
+    from gui_shell_dialog import open_shell_dialog
+    open_shell_dialog(win)
 
 
 def install_topbar(win):
