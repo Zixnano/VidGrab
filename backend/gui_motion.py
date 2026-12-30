@@ -1,7 +1,7 @@
-"""Motion: dialogs and menus fade in, buttons press down, stickers peel and slap.
+"""Motion: dialogs fade in (menus open instantly), buttons press down, stickers peel and slap.
 Everything here follows the View > Animations switch."""
 from PySide6.QtCore import QEvent, QObject, QPoint, QPropertyAnimation, QVariantAnimation, Qt
-from PySide6.QtWidgets import QAbstractButton, QApplication, QDialog, QMenu
+from PySide6.QtWidgets import QAbstractButton, QApplication, QDialog
 
 
 class Motion(QObject):
@@ -27,10 +27,10 @@ class Motion(QObject):
                     and obj.isEnabled()):
                 obj.setProperty("vg_home", obj.pos())
                 obj.move(obj.pos() + QPoint(0, 2))
-        elif isinstance(obj, (QDialog, QMenu)) and obj.isWindow():
+        elif isinstance(obj, QDialog) and obj.isWindow():
             # Window opacity, not a graphics effect: effects can nest and misdraw.
             fade = QPropertyAnimation(obj, b"windowOpacity", obj)
-            fade.setDuration(90 if isinstance(obj, QMenu) else 150)
+            fade.setDuration(80)
             fade.setStartValue(0.0)
             fade.setEndValue(1.0)
             fade.start(QPropertyAnimation.DeleteWhenStopped)

@@ -235,6 +235,7 @@ class ShellFrame(QWidget):
         self.inner = inner
         self.color = color if color in SHELLS else "cream"
         self.overrides = dict(overrides) if isinstance(overrides, dict) else {}
+        self.button_layout = "diagonal"     # A/B: diagonal, level or stacked
         # Speaker dots follow the APP theme accent, not the shell.
         self._accent = QColor(resolve_palette(theme)["accent"])
         if not self._accent.isValid():
@@ -253,6 +254,10 @@ class ShellFrame(QWidget):
         self.overlay.dim = not self.backlight
         self.overlay.setVisible(not self.backlight)
         inner.installEventFilter(self)
+
+    def set_button_layout(self, layout):
+        self.button_layout = layout if layout in ("diagonal", "level", "stacked") else "diagonal"
+        self.update()
 
     def set_color(self, color):
         self.color = color if color in SHELLS else "cream"
@@ -531,10 +536,10 @@ class ShellFrame(QWidget):
         ay = max(340, h * 0.55)
         spots = {"a": (cx + 46, ay - 22), "b": (cx - 28, ay + 14)}
         slot = (cx + 9, ay - 4, 160, 76, -26)
-        if self.color in ("retro_grey", "pearl"):          # level pair
+        if self.button_layout == "level":
             spots = {"a": (cx + 36, ay), "b": (cx - 36, ay)}
             slot = (cx, ay, 156, 76, 0)
-        elif self.color in ("midnight", "lavender"):       # stacked pair
+        elif self.button_layout == "stacked":
             spots = {"a": (cx, ay - 36), "b": (cx, ay + 36)}
             slot = (cx, ay, 156, 76, -90)
         track = self._xpath(*slot)

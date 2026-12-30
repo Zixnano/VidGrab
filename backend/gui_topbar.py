@@ -18,6 +18,8 @@ class FilterButton(QToolButton):
         super().__init__()
         self.win = win
         self.setPopupMode(QToolButton.InstantPopup)
+        # The label has its own arrow; hide Qt's second one.
+        self.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0px; }")
         self.setCursor(Qt.PointingHandCursor)
         self.menu_ = QMenu(self)
         self.menu_.aboutToShow.connect(self._fill)

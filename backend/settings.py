@@ -221,6 +221,8 @@ _V5_DEFAULTS = {
     "shell_backlight": True,
     # Per-part shell color overrides, e.g. {"dpad": "#3a0808"}. Empty string = no override.
     "shell_colors": {},
+    # A/B button layout: diagonal, level or stacked. Never set by the shell color.
+    "shell_buttons": "diagonal",
     # Cream window frame (toolbar, menu bar, status bar, margins) around the dark panels.
     "frame_cream": False,
     # v5.5 polish pass. completion_sound is a preset id from sounds.PRESETS

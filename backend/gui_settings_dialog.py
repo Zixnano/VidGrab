@@ -26,7 +26,7 @@ import gui_common
 from gui_palette import _sync_palette
 from gui_common import load_settings
 from gui_api import _ApiFetchWorker
-from gui_fit import apply_app_qss, fade_in_widget, install_fit
+from gui_fit import apply_app_qss, install_fit
 
 
 def reapply_theme():
@@ -84,7 +84,6 @@ class _SettingsNav(QWidget):
     def _on_row(self, row):
         if row >= 0:
             self.stack.setCurrentIndex(row)
-            fade_in_widget(self.stack.currentWidget(), True, 120)
 
     def build_index(self):
         """Collect each page's visible text so search matches setting names,
@@ -116,6 +115,9 @@ class SettingsDialog(QDialog):
 
     def __init__(self, parent=None, api=None):
         super().__init__(parent)
+        # Every page already scrolls, so gui_fit must not wrap the whole dialog
+        # again: that re-styled every widget and made Settings slow to open.
+        self._vg_scroll = True
         self.api = api
         self.setWindowTitle("Settings")
         install_fit(self, 860, 620, 560, 380)

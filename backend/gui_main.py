@@ -1975,6 +1975,7 @@ class MainWindow(QMainWindow):
                 # Same shell: just refresh the parts that have setters.
                 self.shell.set_overrides(st.get("shell_colors"))
                 self.shell.set_backlight(bool(st.get("shell_backlight", True)))
+                self.shell.set_button_layout(st.get("shell_buttons"))
                 self._root.show()
                 self._apply_toolbar_text()
                 return
@@ -1988,6 +1989,7 @@ class MainWindow(QMainWindow):
             self.shell = ShellFrame(self._root, st.get("shell_color", "cream"),
                                     backlight=bool(st.get("shell_backlight", True)),
                                     overrides=st.get("shell_colors"), theme=st)
+            self.shell.set_button_layout(st.get("shell_buttons"))
             self.shell.dpad.connect(self._shell_dpad)
             self.shell.button.connect(self._shell_button)
             self.setCentralWidget(self.shell)

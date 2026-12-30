@@ -18,6 +18,8 @@ ENTRIES = [
         "Fixed: browsing a big picture folder could crash the app (no more Windows file dialogs, pictures are read by ffmpeg)",
         "Theme Engine fills from your image at once, Save closes it, plus paste and delete",
         "Customize shell has its own screen",
+        "A and B stay diagonal on every shell color, with a setting for other layouts",
+        "Menus open instantly and Settings opens faster; one arrow on the Filter button",
         "Five new shell colors, some with their own A and B layout",
         "Backup and restore, startup options and a Help page in Settings",
         "Fixed: blank list columns, gap in Grid view, stretched Text size slider",

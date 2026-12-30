@@ -6,7 +6,7 @@ what was there when the screen opened.
 """
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QCheckBox, QColorDialog, QDialog, QGridLayout, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog, QGridLayout, QHBoxLayout, QLabel,
                                QMessageBox, QPushButton, QScrollArea, QToolButton, QVBoxLayout,
                                QWidget)
 
@@ -17,7 +17,8 @@ from gui_shell import SHELL_NAMES, SHELLS
 from gui_theme_page import SHELL_PART_GROUPS, SHELL_PART_KEYS
 from palette import luminance
 
-KEYS = ("shell_enabled", "shell_color", "shell_backlight", "shell_colors")
+KEYS = ("shell_enabled", "shell_color", "shell_backlight", "shell_colors", "shell_buttons")
+LAYOUTS = (("Diagonal", "diagonal"), ("Side by side", "level"), ("Stacked", "stacked"))
 
 
 class ShellDialog(QDialog):
@@ -44,6 +45,17 @@ class ShellDialog(QDialog):
         self.light_box = QCheckBox("Backlight on")
         self.light_box.clicked.connect(lambda on: self._change(shell_backlight=on))
         root.addWidget(self.light_box)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("A and B buttons"))
+        self.layout_box = QComboBox()
+        for label, value in LAYOUTS:
+            self.layout_box.addItem(label, value)
+        self.layout_box.activated.connect(
+            lambda i: self._change(shell_buttons=self.layout_box.itemData(i)))
+        row.addWidget(self.layout_box)
+        row.addStretch(1)
+        root.addLayout(row)
 
         root.addWidget(self._heading("Style"))
         grid = QGridLayout()
@@ -103,9 +115,11 @@ class ShellDialog(QDialog):
         st = load_settings()
         color = st.get("shell_color")
         parts = st.get("shell_colors") or {}
+        layout = st.get("shell_buttons")
         return {"shell_enabled": bool(st.get("shell_enabled")),
                 "shell_color": color if color in SHELLS else "cream",
                 "shell_backlight": bool(st.get("shell_backlight", True)),
+                "shell_buttons": layout if layout in ("level", "stacked") else "diagonal",
                 # every key, "" meaning none: the server merges dicts key by key
                 "shell_colors": {k: parts.get(k, "") for k in SHELL_PART_KEYS}}
 
@@ -148,6 +162,7 @@ class ShellDialog(QDialog):
         st = self.state
         self.on_box.setChecked(st["shell_enabled"])
         self.light_box.setChecked(st["shell_backlight"])
+        self.layout_box.setCurrentIndex(max(0, self.layout_box.findData(st["shell_buttons"])))
         for key, button in self.styles.items():
             body = SHELLS[key]["body"]
             fg = "#000000" if luminance(body) > 0.4 else "#ffffff"
